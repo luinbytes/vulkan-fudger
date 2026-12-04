@@ -141,7 +141,7 @@ pub struct Tiers {
     pub t2: Vec<Key>,
     /// Popular before the bucket filter (for stats).
     pub popular_any: usize,
-    /// Distinct pipelines across all databases.
+    /// Distinct pipelines in the replayed (non-local) databases.
     pub total: usize,
     pub mine: Vec<u64>,
     pub has_links: bool,
@@ -157,8 +157,9 @@ impl Tiers {
     }
 }
 
-/// `locals` are the implicit-whitelist databases; `all` includes them.
-pub fn compute_tiers(locals: &[&Summary], all: &[&Summary]) -> Tiers {
+/// `locals` are the implicit-whitelist databases (personal pipelines and my applications);
+/// T1/T2 are drawn from the pipelines and links of `dbs`, the databases Fossilize replays.
+pub fn compute_tiers(locals: &[&Summary], dbs: &[&Summary]) -> Tiers {
     let mut t = Tiers::default();
     let t0: HashSet<Key> = locals.iter().flat_map(|s| s.pipelines.iter().copied()).collect();
     t.t0 = t0.iter().copied().collect();
@@ -167,12 +168,12 @@ pub fn compute_tiers(locals: &[&Summary], all: &[&Summary]) -> Tiers {
     t.mine.sort_unstable();
     t.mine.dedup();
 
-    let mut exist: Vec<Key> = all.iter().flat_map(|s| s.pipelines.iter().copied()).collect();
+    let mut exist: Vec<Key> = dbs.iter().flat_map(|s| s.pipelines.iter().copied()).collect();
     exist.sort_unstable();
     exist.dedup();
     t.total = exist.len();
 
-    let mut links: Vec<(Key, u64)> = all.iter().flat_map(|s| s.links.iter().copied()).collect();
+    let mut links: Vec<(Key, u64)> = dbs.iter().flat_map(|s| s.links.iter().copied()).collect();
     links.sort_unstable();
     links.dedup();
     t.has_links = !links.is_empty();
@@ -231,14 +232,16 @@ pub struct Issued {
 }
 
 /// Picks the tier to issue (1, 2, or 3 = no whitelist). Stays at or above the last issued
-/// tier, and escalates when that tier made no progress since it was issued, so pipelines
-/// that never get recorded as replayed cannot pin us below `max`.
+/// tier, and escalates when that tier made no progress since it was issued, or when at most
+/// 1% of it is left: pipelines that fail or are skipped are never recorded as replayed,
+/// so a finished tier always keeps a few leftovers that must not pin us below `max`.
 pub fn choose_tier(p1: u64, p2: u64, prev: Option<Issued>, max: u8) -> Issued {
     let upto = |k: u8| if k <= 1 { p1 } else { p1 + p2 };
     let lowest = if p1 > 0 { 1 } else if p2 > 0 { 2 } else { 3 };
     let tier = match prev {
         Some(s) if s.tier >= lowest => {
-            if s.tier >= 3 || upto(s.tier) < s.pending { s.tier } else { s.tier + 1 }
+            let left = upto(s.tier);
+            if s.tier >= 3 || (left < s.pending && left * 100 > s.pending) { s.tier } else { s.tier + 1 }
         }
         _ => lowest,
     }
@@ -274,7 +277,7 @@ mod tests {
                 ((6, 99), me), ((6, 99), a), // not in any DB: ignored
             ],
         );
-        let t = compute_tiers(&[&local], &[&local, &crowd]);
+        let t = compute_tiers(&[&local], &[&crowd]);
         assert_eq!(t.t0, vec![(6, 1)]);
         assert_eq!(t.t1, vec![(6, 2), (9, 5)]);
         assert_eq!(t.t2, vec![(6, 4)]);
@@ -301,6 +304,9 @@ mod tests {
         // No progress (e.g. pipelines that never get recorded): escalate.
         assert_eq!(choose_tier(4, 5, i(1, 4), 3), Issued { tier: 2, pending: 9 });
         assert_eq!(choose_tier(4, 5, i(2, 9), 3).tier, 3);
+        // Essentially finished (<= 1% left, e.g. skipped pipelines): escalate.
+        assert_eq!(choose_tier(20, 5, i(1, 6884), 3).tier, 2);
+        assert_eq!(choose_tier(69, 5, i(1, 6884), 3).tier, 1);
         // Never drop below an escalated tier while a lower tier is stuck.
         assert_eq!(choose_tier(4, 1, i(2, 9), 3).tier, 2);
         // Lower tiers finished: move up even without state.

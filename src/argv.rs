@@ -63,6 +63,31 @@ pub fn classify(args: &[String]) -> Result<Replay, String> {
     Ok(r)
 }
 
+/// `args` without the implicit-whitelist databases and `--implicit-whitelist` options.
+/// Fossilize only applies a replay whitelist correctly in master/slave mode with a single
+/// database: with several, the metadata exported to slaves is unfiltered, so slaves index
+/// a different pipeline list than the master counted.
+pub fn without_implicit(args: &[String], implicit: &[usize]) -> Vec<String> {
+    let mut out = vec![];
+    let (mut db, mut it) = (0, args.iter());
+    while let Some(a) = it.next() {
+        if !a.starts_with('-') {
+            if !implicit.contains(&db) {
+                out.push(a.clone());
+            }
+            db += 1;
+        } else if a == "--implicit-whitelist" {
+            it.next();
+        } else {
+            out.push(a.clone());
+            if ONE_VALUE.contains(&a.as_str()) {
+                out.extend(it.next().cloned());
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,6 +107,10 @@ mod tests {
         assert_eq!(r.implicit, vec![0]);
         assert_eq!(r.replayer_cache, "/d/replay_cache");
         assert_eq!(r.device_index.as_deref(), Some("0"));
+        let single = without_implicit(&args(STEAM), &r.implicit);
+        assert_eq!(single.join(" "), STEAM.replacen("local.foz ", "", 1).replace(" --implicit-whitelist 0", "")
+            .split_whitespace().collect::<Vec<_>>().join(" "));
+        assert_eq!(classify(&single).unwrap().databases, vec!["crowd.foz"]);
     }
 
     #[test]

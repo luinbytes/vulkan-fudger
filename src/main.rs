@@ -74,7 +74,8 @@ fn log_line(line: &str) {
 }
 
 enum Decision {
-    Whitelist(PathBuf, String),
+    /// Replacement argv and log line.
+    Exec(Vec<String>, String),
     PassThrough(String),
 }
 
@@ -93,19 +94,18 @@ fn wrapper(original: OsString) -> ! {
         Err(e) => Err(format!("thread: {e}")),
         Ok(_) => rx.recv_timeout(PLAN_TIMEOUT).unwrap_or_else(|e| Err(format!("planning aborted: {e}"))),
     };
-    let mut extra: Vec<OsString> = vec![];
+    let mut argv: Vec<OsString> = rest;
     match decision {
-        Ok(Decision::Whitelist(path, line)) => {
+        Ok(Decision::Exec(args, line)) => {
             log_line(&format!("whitelist {line}"));
-            extra = vec!["--on-disk-replay-whitelist".into(), path.into(), "--on-disk-replay-whitelist-mask".into(), "pipeline".into()];
+            argv = args.into_iter().map(OsString::from).collect();
         }
         Ok(Decision::PassThrough(why)) => log_line(&format!("passthrough {why}")),
         Err(e) => log_line(&format!("fail-open {e}")),
     }
     let err = Command::new(&original)
         .arg0(argv0)
-        .args(&rest)
-        .args(extra)
+        .args(&argv)
         .env_remove(WRAPPER_ENV)
         .env_remove(ORIGINAL_ENV)
         .exec();
@@ -125,6 +125,10 @@ fn decide(original: &OsStr, args: &[OsString]) -> Result<Decision, String> {
         Ok(r) => r,
         Err(why) => return Ok(Decision::PassThrough(why)),
     };
+    let single = argv::without_implicit(&args, &r.implicit);
+    if argv::classify(&single).map(|s| s.databases.len()) != Ok(1) {
+        return Ok(Decision::PassThrough("need exactly one non-local database for a whitelist".into()));
+    }
     let max = match std::env::var("VULKAN_FUDGER_MAX_TIER") {
         Err(_) => 3,
         Ok(v) => v.parse().ok().filter(|m| (1..=3).contains(m)).ok_or(format!("bad VULKAN_FUDGER_MAX_TIER={v}"))?,
@@ -138,8 +142,11 @@ fn decide(original: &OsStr, args: &[OsString]) -> Result<Decision, String> {
         .iter()
         .map(|db| plan::cached_summary(Path::new(db), &cache).map_err(|e| format!("{db}: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
-    let locals: Vec<_> = r.implicit.iter().map(|&i| &summaries[i]).collect();
-    let tiers = plan::compute_tiers(&locals, &summaries.iter().collect::<Vec<_>>());
+    let (locals, replayed_dbs): (Vec<_>, Vec<_>) = summaries.iter().enumerate().partition(|(i, _)| r.implicit.contains(i));
+    let tiers = plan::compute_tiers(
+        &locals.into_iter().map(|(_, s)| s).collect::<Vec<_>>(),
+        &replayed_dbs.into_iter().map(|(_, s)| s).collect::<Vec<_>>(),
+    );
     if !tiers.has_links {
         return Ok(Decision::PassThrough("no application links in databases".into()));
     }
@@ -168,7 +175,13 @@ fn decide(original: &OsStr, args: &[OsString]) -> Result<Decision, String> {
     }
     write_atomic(&state_path, |f| writeln!(f, "{uuid} {} {}", issued.tier, issued.pending))
         .map_err(|e| format!("{}: {e}", state_path.display()))?;
-    Ok(if issued.tier < 3 { Decision::Whitelist(wl, line) } else { Decision::PassThrough(line) })
+    if issued.tier >= 3 {
+        return Ok(Decision::PassThrough(line));
+    }
+    let mut argv = single;
+    argv.extend(["--on-disk-replay-whitelist".into(), wl.to_str().ok_or("non-UTF-8 cache path")?.to_string()]);
+    argv.extend(["--on-disk-replay-whitelist-mask".into(), "pipeline".into()]);
+    Ok(Decision::Exec(argv, line))
 }
 
 /// Last issued tier, if recorded for the same driver UUID.
@@ -264,8 +277,8 @@ fn load(a: &DbArgs) -> Result<(Vec<plan::Summary>, plan::Tiers), String> {
         .iter()
         .map(|p| plan::cached_summary(Path::new(p), &cache).map_err(|e| format!("{p}: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
-    let locals: Vec<_> = summaries[..a.locals.len()].iter().collect();
-    let tiers = plan::compute_tiers(&locals, &summaries.iter().collect::<Vec<_>>());
+    let (locals, dbs) = summaries.split_at(a.locals.len());
+    let tiers = plan::compute_tiers(&locals.iter().collect::<Vec<_>>(), &dbs.iter().collect::<Vec<_>>());
     Ok((summaries, tiers))
 }
 
