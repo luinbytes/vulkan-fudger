@@ -2,3 +2,7 @@
 # so the wrapper must not depend on any shared library.
 [target.x86_64-unknown-linux-gnu]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-unknown-linux-musl]
+# Rescan libc after compiler_builtins introduces its getauxval reference.
+rustflags = ["-C", "link-arg=-lc"]
