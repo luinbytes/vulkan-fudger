@@ -11,9 +11,10 @@ mod wrapper;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const WRAPPER_ENV: &str = "FOSSILIZE_REPLAY_WRAPPER";
 const ORIGINAL_ENV: &str = "FOSSILIZE_REPLAY_WRAPPER_ORIGINAL_APP";
@@ -30,12 +31,20 @@ env (wrapper mode): VULKAN_FUDGER_DISABLE=1, VULKAN_FUDGER_MAX_TIER=1|2|3 (defau
 
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
-extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
-    use std::{ffi::OsString, process::exit};
-    if let Some(original) = std::env::var_os(ORIGINAL_ENV) {
-        wrapper::handoff(original);
+extern "C" fn main(argc: libc::c_int, argv: *const *const libc::c_char) -> libc::c_int {
+    use std::ffi::{CStr, OsStr, OsString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::process::exit;
+    // The arguments come from here only: std::env::args is empty on musl without the Rust
+    // runtime start-up.
+    let raw: &[*const libc::c_char] =
+        if argv.is_null() || argc <= 0 { &[] } else { unsafe { std::slice::from_raw_parts(argv, argc as usize) } };
+    let original = unsafe { libc::getenv(c"FOSSILIZE_REPLAY_WRAPPER_ORIGINAL_APP".as_ptr()) };
+    if !original.is_null() {
+        wrapper::handoff(unsafe { CStr::from_ptr(original) }, argv, raw);
     }
-    let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<OsString> =
+        raw.iter().skip(1).map(|&a| OsStr::from_bytes(unsafe { CStr::from_ptr(a) }.to_bytes()).to_owned()).collect();
     if args.first().is_some_and(|a| a == wrapper::PLAN_CMD) {
         exit(wrapper::planner(&args[1..]));
     }
@@ -64,7 +73,7 @@ pub fn cache_path() -> Result<PathBuf, String> {
 }
 
 /// Creates the cache directory (0700) and returns it, refusing a symlink or a directory
-/// someone else owns.
+/// someone else owns, and making an existing one private.
 pub fn cache_dir() -> Result<PathBuf, String> {
     let dir = cache_path()?;
     let err = |e: io::Error| format!("{}: {e}", dir.display());
@@ -73,9 +82,13 @@ pub fn cache_dir() -> Result<PathBuf, String> {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(err(e)),
         _ => {}
     }
-    let m = std::fs::symlink_metadata(&dir).map_err(err)?;
-    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
+    let fd = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(&dir).map_err(err)?;
+    let m = fd.metadata().map_err(err)?;
+    if m.uid() != unsafe { libc::geteuid() } {
         return Err(format!("{}: not a directory owned by this user", dir.display()));
+    }
+    if m.mode() & 0o077 != 0 && unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
+        return Err(err(io::Error::last_os_error()));
     }
     Ok(dir)
 }
@@ -176,30 +189,48 @@ fn db_args(args: &[String], allow_plan: bool) -> Result<DbArgs, String> {
     Ok(a)
 }
 
-fn load(a: &DbArgs) -> Result<(Vec<plan::Summary>, plan::Tiers), String> {
+fn load(a: &DbArgs) -> Result<(Vec<plan::Db>, plan::Tiers, PathBuf), String> {
     let cache = cache_dir()?;
     let paths: Vec<&String> = a.locals.iter().chain(&a.dbs).collect();
-    let summaries = paths
+    let dbs = paths
         .iter()
-        .map(|p| plan::cached_summary(Path::new(p), &cache).map_err(|e| format!("{p}: {e}")))
+        .map(|p| plan::open_db(Path::new(p), &cache).map_err(|e| format!("{p}: {e}")))
         .collect::<Result<Vec<_>, _>>()?;
-    let (locals, dbs) = summaries.split_at(a.locals.len());
-    let tiers = plan::compute_tiers(&locals.iter().collect::<Vec<_>>(), &dbs.iter().collect::<Vec<_>>());
-    Ok((summaries, tiers))
+    let (locals, crowd) = dbs.split_at(a.locals.len());
+    fn summaries(d: &[plan::Db]) -> Vec<&plan::Summary> {
+        d.iter().map(|d| &d.summary).collect()
+    }
+    let tiers = plan::compute_tiers(&summaries(locals), &summaries(crowd));
+    Ok((dbs, tiers, cache))
+}
+
+/// Parents the tier-`k` whitelist needs from each replayed database (all of `dbs` past the locals).
+fn dependencies(a: &DbArgs, dbs: &[plan::Db], t: &plan::Tiers, k: u8, cache: &Path) -> Result<plan::Deps, String> {
+    let selected: Vec<foz::Key> = t.upto(k).collect();
+    let mut all = plan::Deps::default();
+    for (db, path) in dbs[a.locals.len()..].iter().zip(&a.dbs) {
+        let d = plan::dependencies(db, &selected, k, cache, Instant::now() + Duration::from_secs(3600))
+            .map_err(|e| format!("{path}: {e}"))?;
+        all.added.extend(d.added);
+        all.unknown += d.unknown;
+    }
+    all.added.sort_unstable();
+    all.added.dedup();
+    Ok(all)
 }
 
 fn stats(args: &[String]) -> Result<(), String> {
     let a = db_args(args, false)?;
     let start = Instant::now();
-    let (summaries, t) = load(&a)?;
+    let (dbs, t, cache) = load(&a)?;
     let ms = start.elapsed().as_millis();
     const NAMES: [&str; foz::TAG_COUNT] = [
         "application info", "sampler", "descriptor set layout", "pipeline layout", "shader module",
         "render pass", "graphics pipeline", "compute pipeline", "application blob link", "raytracing pipeline",
     ];
-    for (path, s) in a.locals.iter().chain(&a.dbs).zip(&summaries) {
+    for (path, db) in a.locals.iter().chain(&a.dbs).zip(&dbs) {
         println!("{path}");
-        for (name, n) in NAMES.iter().zip(s.counts) {
+        for (name, n) in NAMES.iter().zip(db.summary.counts) {
             println!("  {name:<24}{n:>12}");
         }
     }
@@ -223,19 +254,26 @@ fn stats(args: &[String]) -> Result<(), String> {
         println!("  {name:<36}{n:>10}{:>8.2}%", pct(n));
     }
     println!("\nplanning took {ms} ms");
+    println!("\nparent pipelines (base pipelines and pipeline libraries) whitelists also need:");
+    for k in [1, 2] {
+        let start = Instant::now();
+        let d = dependencies(&a, &dbs, &t, k, &cache)?;
+        println!("  T0..T{k}: {} added, {} payloads unreadable, {} ms", d.added.len(), d.unknown, start.elapsed().as_millis());
+    }
     Ok(())
 }
 
 fn plan_cmd(args: &[String]) -> Result<(), String> {
     let a = db_args(args, true)?;
     let out = a.out.clone().ok_or(format!("-o <whitelist.foz> is required\n\n{USAGE}"))?;
-    let (_, t) = load(&a)?;
+    let (dbs, t, cache) = load(&a)?;
     if !t.has_links {
         return Err("databases contain no application links; nothing to prioritise".into());
     }
+    let deps = dependencies(&a, &dbs, &t, a.tier, &cache)?;
     let n = t.upto(a.tier).count();
-    foz::write_whitelist(Path::new(&out), t.upto(a.tier)).map_err(|e| format!("{out}: {e}"))?;
-    println!("wrote {out}: tier {} whitelist, {n} pipelines", a.tier);
-    println!("use: fossilize_replay ... --on-disk-replay-whitelist {out} --on-disk-replay-whitelist-mask pipeline");
+    foz::write_whitelist(Path::new(&out), t.upto(a.tier).chain(deps.added.iter().copied())).map_err(|e| format!("{out}: {e}"))?;
+    println!("wrote {out}: tier {} whitelist, {n} pipelines and {} parent pipelines", a.tier, deps.added.len());
+    println!("use: fossilize_replay ... --on-disk-replay-whitelist {out} --on-disk-replay-whitelist-mask 2c0");
     Ok(())
 }

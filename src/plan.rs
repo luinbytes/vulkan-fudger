@@ -6,6 +6,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+use std::time::Instant;
 
 /// What planning needs from one database.
 #[derive(Default, Debug, PartialEq)]
@@ -14,18 +15,27 @@ pub struct Summary {
     pub apps: Vec<u64>,
     /// Sorted, deduplicated.
     pub pipelines: Vec<Key>,
+    /// Offset of the entry Fossilize uses (the first) for each of `pipelines`.
+    pub offsets: Vec<u64>,
     /// (pipeline, application) sorted, deduplicated.
     pub links: Vec<(Key, u64)>,
 }
 
+impl Summary {
+    pub fn offset(&self, key: Key) -> Option<u64> {
+        self.pipelines.binary_search(&key).ok().map(|i| self.offsets[i])
+    }
+}
+
 pub fn summarize(file: &File) -> io::Result<Summary> {
     let mut s = Summary::default();
-    foz::scan(file, |t| t == TAG_LINK, |tag, hash, payload| {
+    let mut pipelines = vec![];
+    foz::scan(file, |t| t == TAG_LINK, |tag, hash, offset, payload| {
         s.counts[tag as usize] += 1;
         if tag == TAG_APPINFO {
             s.apps.push(hash);
         } else if is_pipeline(tag) {
-            s.pipelines.push((tag, hash));
+            pipelines.push(((tag, hash), offset));
         } else if let (TAG_LINK, Some(p)) = (tag, payload) {
             // Links to non-pipeline objects (modules, layouts) are irrelevant here; invalid
             // links are skipped.
@@ -39,105 +49,224 @@ pub fn summarize(file: &File) -> io::Result<Summary> {
     })?;
     s.apps.sort_unstable();
     s.apps.dedup();
-    s.pipelines.sort_unstable();
-    s.pipelines.dedup();
+    // Offsets grow through the file, so the first entry of each key survives the dedup.
+    pipelines.sort_unstable();
+    pipelines.dedup_by_key(|p| p.0);
+    (s.pipelines, s.offsets) = pipelines.into_iter().unzip();
     s.links.sort_unstable();
     s.links.dedup();
     Ok(s)
 }
 
-const SUMMARY_MAGIC: &[u8; 8] = b"VFSUM02\n";
-/// Far above any real summary (the 5.68 GB BeamNG archive summarises to about 50 MB).
+const SUMMARY_MAGIC: &[u8; 8] = b"VFSUM03\n";
+/// Far above any real summary (the 5.68 GB BeamNG archive summarises to about 65 MB).
 const MAX_SUMMARY: u64 = 512 << 20;
 
-/// Identity of an open database file: (dev, inode, size, mtime ns).
-fn file_id(f: &File) -> io::Result<[u64; 4]> {
-    let m = f.metadata()?;
-    Ok([m.dev(), m.ino(), m.len(), (m.mtime() * 1_000_000_000 + m.mtime_nsec()) as u64])
+/// Identity of a database file: (dev, inode, size, mtime ns).
+type FileId = [u64; 4];
+
+fn file_id(m: &std::fs::Metadata) -> FileId {
+    [m.dev(), m.ino(), m.len(), (m.mtime() * 1_000_000_000 + m.mtime_nsec()) as u64]
 }
 
 pub fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3))
 }
 
-/// Summary of `path`, served from `cache_dir` when the file's path, device, inode, size and
-/// mtime match. Fails if the file changes while it is scanned.
-pub fn cached_summary(path: &Path, cache_dir: &Path) -> io::Result<Summary> {
+/// An open database with its summary.
+pub struct Db {
+    pub summary: Summary,
+    pub file: File,
+    pub id: FileId,
+    /// Magic, identity and canonical path: the key of every cache derived from this file.
+    header: Vec<u8>,
+    canonical: Vec<u8>,
+}
+
+impl Db {
+    /// Whether `path`, opened the way Fossilize opens it, is still the file that was summarised.
+    pub fn is_at(&self, path: &Path) -> bool {
+        std::fs::metadata(path).is_ok_and(|m| file_id(&m) == self.id)
+    }
+}
+
+/// Opens `path` and summarises it, served from `cache_dir` when the file's path, device,
+/// inode, size and mtime match. Fails if the file changes while it is scanned.
+pub fn open_db(path: &Path, cache_dir: &Path) -> io::Result<Db> {
     let path = std::fs::canonicalize(path)?;
     let file = File::open(&path)?;
     let pbytes = path.as_os_str().as_encoded_bytes();
     let cache = cache_dir.join(format!("db-{:016x}.bin", fnv(pbytes)));
-    let id = file_id(&file)?;
+    let id = file_id(&file.metadata()?);
     let mut header = SUMMARY_MAGIC.to_vec();
     id.iter().for_each(|x| header.extend(x.to_le_bytes()));
     header.extend((pbytes.len() as u64).to_le_bytes());
     header.extend(pbytes);
-    if let Ok(data) = crate::read_regular(&cache, MAX_SUMMARY)
-        && data.starts_with(&header)
-        && let Some(s) = decode_summary(&data[header.len()..])
-    {
-        return Ok(s);
-    }
-    let s = summarize(&file)?;
-    if file_id(&file)? != id {
-        return Err(io::Error::other("database changed while it was read"));
-    }
-    crate::write_atomic(&cache, |w| {
-        let mut w = io::BufWriter::with_capacity(1 << 20, w);
-        w.write_all(&header)?;
-        w.write_all(&encode_summary(&s))?;
-        w.flush()
-    })?;
-    Ok(s)
+    let cached = crate::read_regular(&cache, MAX_SUMMARY)
+        .ok()
+        .and_then(|data| decode_summary(data.strip_prefix(header.as_slice())?));
+    let summary = match cached {
+        Some(s) => s,
+        None => {
+            let s = summarize(&file)?;
+            if file_id(&file.metadata()?) != id {
+                return Err(io::Error::other("database changed while it was read"));
+            }
+            crate::write_atomic(&cache, |w| {
+                let mut w = io::BufWriter::with_capacity(1 << 20, w);
+                w.write_all(&header)?;
+                w.write_all(&encode_summary(&s))?;
+                w.flush()
+            })?;
+            s
+        }
+    };
+    Ok(Db { summary, file, id, header, canonical: pbytes.to_vec() })
 }
 
 fn encode_summary(s: &Summary) -> Vec<u8> {
-    let mut v = Vec::with_capacity(s.links.len() * 17 + s.pipelines.len() * 9 + 256);
+    let mut v = Vec::with_capacity(s.links.len() * 17 + s.pipelines.len() * 17 + 256);
     let u = |v: &mut Vec<u8>, x: u64| v.extend(x.to_le_bytes());
     s.counts.iter().for_each(|&c| u(&mut v, c));
     u(&mut v, s.apps.len() as u64);
     s.apps.iter().for_each(|&a| u(&mut v, a));
     u(&mut v, s.pipelines.len() as u64);
-    for &(t, h) in &s.pipelines {
+    for (&(t, h), &o) in s.pipelines.iter().zip(&s.offsets) {
         v.push(t);
         u(&mut v, h);
+        u(&mut v, o);
     }
-    u(&mut v, s.links.len() as u64);
-    for &((t, h), a) in &s.links {
-        v.push(t);
-        u(&mut v, h);
-        u(&mut v, a);
-    }
+    encode_keys(&mut v, s.links.iter().map(|&(k, a)| (k, Some(a))));
     v
 }
 
-fn decode_summary(mut d: &[u8]) -> Option<Summary> {
-    fn u(d: &mut &[u8]) -> Option<u64> {
-        let (x, rest) = d.split_first_chunk::<8>()?;
-        *d = rest;
+/// Count, then tag, hash and optional extra value for each key.
+fn encode_keys(v: &mut Vec<u8>, keys: impl ExactSizeIterator<Item = (Key, Option<u64>)>) {
+    v.extend((keys.len() as u64).to_le_bytes());
+    for ((t, h), x) in keys {
+        v.push(t);
+        v.extend(h.to_le_bytes());
+        v.extend(x.map(u64::to_le_bytes).iter().flatten());
+    }
+}
+
+/// Reader over the little-endian encodings above.
+struct Dec<'a>(&'a [u8]);
+
+impl Dec<'_> {
+    fn u(&mut self) -> Option<u64> {
+        let (x, rest) = self.0.split_first_chunk::<8>()?;
+        self.0 = rest;
         Some(u64::from_le_bytes(*x))
     }
-    fn b(d: &mut &[u8]) -> Option<u8> {
-        let (x, rest) = d.split_first()?;
-        *d = rest;
-        Some(*x)
+
+    fn key(&mut self) -> Option<Key> {
+        let (&t, rest) = self.0.split_first()?;
+        self.0 = rest;
+        Some((t, self.u()?))
     }
-    // Element count, checked against the bytes left before anything is allocated for it.
-    fn n(d: &mut &[u8], size: usize) -> Option<usize> {
-        let n = usize::try_from(u(d)?).ok()?;
-        (n <= d.len() / size).then_some(n)
+
+    /// Element count, checked against the bytes left before anything is allocated for it.
+    fn n(&mut self, size: usize) -> Option<usize> {
+        let n = usize::try_from(self.u()?).ok()?;
+        (n <= self.0.len() / size).then_some(n)
     }
+}
+
+fn decode_summary(d: &[u8]) -> Option<Summary> {
+    let mut d = Dec(d);
     let mut s = Summary::default();
     for c in &mut s.counts {
-        *c = u(&mut d)?;
+        *c = d.u()?;
     }
-    let k = n(&mut d, 8)?;
-    s.apps = (0..k).map(|_| u(&mut d)).collect::<Option<_>>()?;
-    let k = n(&mut d, 9)?;
-    s.pipelines = (0..k).map(|_| Some((b(&mut d)?, u(&mut d)?))).collect::<Option<_>>()?;
-    let k = n(&mut d, 17)?;
-    s.links = (0..k).map(|_| Some(((b(&mut d)?, u(&mut d)?), u(&mut d)?))).collect::<Option<_>>()?;
-    d.is_empty().then_some(s)
+    let k = d.n(8)?;
+    s.apps = (0..k).map(|_| d.u()).collect::<Option<_>>()?;
+    let k = d.n(17)?;
+    (s.pipelines, s.offsets) = (0..k).map(|_| Some((d.key()?, d.u()?))).collect::<Option<Vec<_>>>()?.into_iter().unzip();
+    let k = d.n(17)?;
+    s.links = (0..k).map(|_| Some((d.key()?, d.u()?))).collect::<Option<_>>()?;
+    d.0.is_empty().then_some(s)
+}
+
+/// Parent pipelines a whitelist must also list: Fossilize only sees whitelisted pipelines,
+/// so a pipeline whose base pipeline or pipeline library is not listed cannot be built.
+#[derive(Debug, Default, PartialEq)]
+pub struct Deps {
+    /// Pipelines of the database referenced by the selection, directly or transitively, and
+    /// not in it.
+    pub added: Vec<Key>,
+    /// Payloads that could not be read or parsed (their own parents stay unknown), plus any
+    /// left when the round limit was reached.
+    pub unknown: u64,
+}
+
+/// Largest pipeline payload read for its references; real ones are a few KiB.
+const MAX_PIPELINE_JSON: u32 = 1 << 20;
+/// Library nesting followed; DXVK and vkd3d-proton use one level.
+const MAX_ROUNDS: usize = 16;
+const DEPS_MAGIC: &[u8; 8] = b"VFDEP01\n";
+
+/// `Deps` of `selected` (the content of the `slot` whitelist) in `db`, cached in `cache_dir`
+/// per database path and slot. Gives up with an error at `deadline`.
+pub fn dependencies(db: &Db, selected: &[Key], slot: u8, cache_dir: &Path, deadline: Instant) -> io::Result<Deps> {
+    let mut key = db.header.clone();
+    encode_keys(&mut key, selected.iter().map(|&k| (k, None)));
+    let mut header = DEPS_MAGIC.to_vec();
+    header.extend(fnv(&key).to_le_bytes());
+    header.extend(&db.header);
+    let cache = cache_dir.join(format!("deps-{:016x}-{slot}.bin", fnv(&db.canonical)));
+    if let Ok(data) = crate::read_regular(&cache, MAX_SUMMARY)
+        && let Some(rest) = data.strip_prefix(header.as_slice())
+        && let Some(deps) = decode_deps(rest)
+    {
+        return Ok(deps);
+    }
+    let s = &db.summary;
+    let mut deps = Deps::default();
+    let mut seen: HashSet<Key> = selected.iter().copied().collect();
+    let mut frontier: Vec<(u64, Key)> = selected.iter().filter_map(|&k| Some((s.offset(k)?, k))).collect();
+    for _ in 0..MAX_ROUNDS {
+        // In file order, so the reads run forward through the archive.
+        frontier.sort_unstable();
+        let mut next = vec![];
+        for (i, &(offset, key)) in frontier.iter().enumerate() {
+            if i % 1024 == 0 && Instant::now() > deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "pipeline dependencies took too long"));
+            }
+            let Some(parents) = foz::read_payload(&db.file, offset, key, MAX_PIPELINE_JSON).and_then(|j| foz::pipeline_parents(&j))
+            else {
+                deps.unknown += 1;
+                continue;
+            };
+            for h in parents {
+                let p = (key.0, h);
+                if let Some(o) = s.offset(p)
+                    && seen.insert(p)
+                {
+                    deps.added.push(p);
+                    next.push((o, p));
+                }
+            }
+        }
+        frontier = next;
+    }
+    deps.unknown += frontier.len() as u64;
+    deps.added.sort_unstable();
+    crate::write_atomic(&cache, |w| {
+        let mut v = header;
+        v.extend(deps.unknown.to_le_bytes());
+        encode_keys(&mut v, deps.added.iter().map(|&k| (k, None)));
+        w.write_all(&v)
+    })?;
+    Ok(deps)
+}
+
+fn decode_deps(d: &[u8]) -> Option<Deps> {
+    let mut d = Dec(d);
+    let unknown = d.u()?;
+    let k = d.n(9)?;
+    let added = (0..k).map(|_| d.key()).collect::<Option<_>>()?;
+    d.0.is_empty().then_some(Deps { added, unknown })
 }
 
 #[derive(Debug, Default)]
@@ -219,7 +348,7 @@ pub fn replayed(base: &str, uuid: &str) -> io::Result<HashSet<Key>> {
     let mut done = HashSet::new();
     let names = std::iter::once(format!("{base}.{uuid}.foz")).chain((1..256).map(|n| format!("{base}.{uuid}.{n}.foz")));
     for name in names {
-        match foz::scan_file(Path::new(&name), |_| false, |t, h, _| {
+        match foz::scan_file(Path::new(&name), |_| false, |t, h, _, _| {
             if is_pipeline(t) {
                 done.insert((t, h));
             }
@@ -290,6 +419,7 @@ mod tests {
     fn summary(apps: &[u64], pipelines: &[Key], links: &[(Key, u64)]) -> Summary {
         let mut s = Summary { apps: apps.to_vec(), pipelines: pipelines.to_vec(), links: links.to_vec(), ..Default::default() };
         s.pipelines.sort_unstable();
+        s.offsets = vec![0; s.pipelines.len()];
         s.links.sort_unstable();
         s
     }
@@ -386,19 +516,72 @@ mod tests {
         std::fs::write(&path, &db).unwrap();
         let cache = dir.join("cache");
         std::fs::create_dir(&cache).unwrap();
-        let s = cached_summary(&path, &cache).unwrap();
+        let db = open_db(&path, &cache).unwrap();
+        let s = &db.summary;
         assert_eq!(s.pipelines, vec![(6, 1), (6, 2)]);
         assert_eq!(s.links, vec![((6, 1), 0xaa)]);
         assert_eq!(s.counts[TAG_LINK as usize], 3);
-        assert_eq!(cached_summary(&path, &cache).unwrap(), s);
+        let first = |key| foz::read_payload(&db.file, s.offset(key).unwrap(), key, 64);
+        assert_eq!((first((6, 1)), first((6, 2))), (Some(b"{}".to_vec()), Some(b"{}".to_vec())));
+        assert_eq!(&open_db(&path, &cache).unwrap().summary, s);
         assert_eq!(std::fs::read_dir(&cache).unwrap().count(), 1);
         // Corrupted cache is ignored and rebuilt, including one claiming huge element counts.
         let c = std::fs::read_dir(&cache).unwrap().next().unwrap().unwrap().path();
-        std::fs::write(&c, b"VFSUM02\ngarbage").unwrap();
-        assert_eq!(cached_summary(&path, &cache).unwrap(), s);
+        std::fs::write(&c, b"VFSUM03\ngarbage").unwrap();
+        assert_eq!(&open_db(&path, &cache).unwrap().summary, s);
+        // Replacing the file at the path (rename, as Steam's updates do) is noticed.
+        assert!(db.is_at(&path));
+        std::fs::write(dir.join("new.foz"), foz::empty_archive()).unwrap();
+        std::fs::rename(dir.join("new.foz"), &path).unwrap();
+        assert!(!db.is_at(&path));
         let mut huge = vec![0u8; 8 * TAG_COUNT];
         huge.extend(u64::MAX.to_le_bytes());
         assert!(decode_summary(&huge).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn dependency_closure() {
+        let dir = std::env::temp_dir().join(format!("vf-test-deps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("cache")).unwrap();
+        let gfx = |parents: &[u64]| {
+            let libs: Vec<String> = parents.iter().map(|p| format!("\"{p:016x}\"")).collect();
+            format!(r#"{{"version":6,"graphicsPipelines":{{"x":{{"basePipelineHandle":"0000000000000000","pNext":[{{"libraries":[{}],"sType":1000290000}}]}}}}}}"#, libs.join(",")).into_bytes()
+        };
+        let mut a = foz::empty_archive();
+        entry(&mut a, 6, 1, &gfx(&[2]), true); // 1 -> 2 -> 3: chain of two
+        entry(&mut a, 6, 2, &gfx(&[3]), false);
+        entry(&mut a, 6, 3, &gfx(&[]), true);
+        entry(&mut a, 6, 4, &gfx(&[5]), true); // 4 <-> 5: cycle
+        entry(&mut a, 6, 5, &gfx(&[4, 99]), true); // 99 is not in the archive
+        entry(&mut a, 7, 6, br#"{"version":6,"computePipelines":{"x":{"basePipelineHandle":"0000000000000002"}}}"#, true);
+        entry(&mut a, 6, 7, &[vec![b' '; MAX_PIPELINE_JSON as usize], gfx(&[3])].concat(), true); // oversized
+        entry(&mut a, 7, 2, br#"{"version":6,"computePipelines":{}}"#, false);
+        let path = dir.join("db.foz");
+        std::fs::write(&path, &a).unwrap();
+        let cache = dir.join("cache");
+        let db = open_db(&path, &cache).unwrap();
+        let later = Instant::now() + std::time::Duration::from_secs(60);
+        let deps = |sel: &[Key]| dependencies(&db, sel, 1, &cache, later).unwrap();
+        // Selected child, parent not selected: parent and grandparent added.
+        assert_eq!(deps(&[(6, 1)]), Deps { added: vec![(6, 2), (6, 3)], unknown: 0 });
+        assert_eq!(deps(&[(6, 2), (6, 1)]), Deps { added: vec![(6, 3)], unknown: 0 });
+        // Cycle terminates; references outside the archive are dropped.
+        assert_eq!(deps(&[(6, 4)]), Deps { added: vec![(6, 5)], unknown: 0 });
+        // Parents have the child's tag: compute 6 depends on compute 2 only.
+        assert_eq!(deps(&[(7, 6)]), Deps { added: vec![(7, 2)], unknown: 0 });
+        // Oversized payload: kept, dependencies unknown; the rest of the plan stands.
+        assert_eq!(deps(&[(6, 7), (6, 4), (6, 50)]), Deps { added: vec![(6, 5)], unknown: 1 });
+        // Served from the cache: a corrupted cache file is recomputed.
+        let c = cache.join(format!("deps-{:016x}-1.bin", fnv(&db.canonical)));
+        assert_eq!(decode_deps(&std::fs::read(&c).unwrap()[8 + 8 + db.header.len()..]).unwrap().unknown, 1);
+        std::fs::write(&c, b"VFDEP01\n").unwrap();
+        assert_eq!(deps(&[(6, 7), (6, 4), (6, 50)]).unknown, 1);
+        // Past the deadline: an error, nothing cached.
+        let _ = std::fs::remove_file(&c);
+        assert!(dependencies(&db, &[(6, 1)], 1, &cache, Instant::now() - std::time::Duration::from_secs(1)).is_err());
+        assert!(!c.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

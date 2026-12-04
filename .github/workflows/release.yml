@@ -38,6 +38,10 @@ jobs:
             exit 1
           fi
 
+          # The release executable itself: status, and the argv Fossilize receives in
+          # pass-through, disabled, whitelist and crowd-only modes.
+          python3 -I ci/check-release.py "$binary"
+
           mkdir dist
           asset="vulkan-fudger-$ARCH-linux"
           cp "$binary" "dist/$asset"

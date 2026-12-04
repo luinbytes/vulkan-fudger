@@ -3,6 +3,7 @@
 use std::fs::File;
 use std::collections::HashSet;
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 pub const TAG_APPINFO: u8 = 0;
@@ -33,14 +34,14 @@ fn bad(msg: impl Into<String>) -> io::Error {
 pub const MAX_PAYLOAD: u32 = 4096;
 
 /// Walks every entry of an archive. `want(tag)` selects entries whose decoded payload is
-/// passed to `visit`; all other payloads are skipped without reading. A wanted payload is
-/// `None` when it is empty, oversized, fails its CRC or size checks, or repeats an earlier
-/// entry name (Fossilize keeps the first). A truncated final entry (archive still being
-/// appended) ends the walk silently, like Fossilize does.
+/// passed to `visit` with the entry's tag, hash and offset; all other payloads are skipped
+/// without reading. A wanted payload is `None` when it is empty, oversized, fails its CRC or
+/// size checks, or repeats an earlier entry name (Fossilize keeps the first). A truncated
+/// final entry (archive still being appended) ends the walk silently, like Fossilize does.
 pub fn scan<R: Read + Seek>(
     mut r: R,
     want: impl Fn(u8) -> bool,
-    mut visit: impl FnMut(u8, u64, Option<&[u8]>) -> io::Result<()>,
+    mut visit: impl FnMut(u8, u64, u64, Option<&[u8]>) -> io::Result<()>,
 ) -> io::Result<()> {
     let len = r.seek(SeekFrom::End(0))?;
     r.seek(SeekFrom::Start(0))?;
@@ -59,41 +60,79 @@ pub fn scan<R: Read + Seek>(
     let mut seen = HashSet::new();
     while offset + HEADER_LEN as u64 <= len {
         r.read_exact(&mut head)?;
+        let start = offset;
         offset += HEADER_LEN as u64;
-        let word = |i: usize| u32::from_le_bytes(head[NAME_LEN + 4 * i..NAME_LEN + 4 * i + 4].try_into().unwrap());
-        let (size, format, crc, raw_size) = (word(0), word(1), word(2), word(3));
-        if offset + size as u64 > len {
-            break;
-        }
-        offset += size as u64;
-        // Same field split as Fossilize: tag = chars 8..24, hash = chars 24..40.
-        let hex = |s: &[u8]| std::str::from_utf8(s).ok().and_then(|s| u64::from_str_radix(s, 16).ok());
-        let (Some(tag), Some(hash)) = (hex(&head[8..24]), hex(&head[24..40])) else {
+        let Some(h) = Header::parse(&head) else {
             return Err(bad("corrupt entry name"));
         };
-        if tag >= TAG_COUNT as u64 {
-            r.seek_relative(size as i64)?;
+        if offset + h.size as u64 > len {
+            break;
+        }
+        offset += h.size as u64;
+        if h.tag >= TAG_COUNT as u64 {
+            r.seek_relative(h.size as i64)?;
             continue;
         }
-        let tag = tag as u8;
-        if !want(tag) || !seen.insert((tag, hash)) || size == 0 || size > MAX_PAYLOAD || raw_size > MAX_PAYLOAD {
-            r.seek_relative(size as i64)?;
-            visit(tag, hash, None)?;
+        let tag = h.tag as u8;
+        if !want(tag) || !seen.insert((tag, h.hash)) || !h.fits(MAX_PAYLOAD) {
+            r.seek_relative(h.size as i64)?;
+            visit(tag, h.hash, start, None)?;
             continue;
         }
-        let stored = &mut stored[..size as usize];
+        let stored = &mut stored[..h.size as usize];
         r.read_exact(stored)?;
-        let decoded = match format {
-            _ if crc != 0 && crc32(stored) != crc => None,
-            FORMAT_NONE if raw_size == size => Some(stored.to_vec()),
-            FORMAT_DEFLATE => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(stored, raw_size as usize)
-                .ok()
-                .filter(|out| out.len() == raw_size as usize),
-            _ => None,
-        };
-        visit(tag, hash, decoded.as_deref())?;
+        visit(tag, h.hash, start, h.decode(stored).as_deref())?;
     }
     Ok(())
+}
+
+/// One entry header: 40-character name, then stored size, format, CRC and decoded size.
+struct Header {
+    tag: u64,
+    hash: u64,
+    size: u32,
+    format: u32,
+    crc: u32,
+    raw_size: u32,
+}
+
+impl Header {
+    fn parse(head: &[u8; HEADER_LEN]) -> Option<Header> {
+        let word = |i: usize| u32::from_le_bytes(head[NAME_LEN + 4 * i..NAME_LEN + 4 * i + 4].try_into().unwrap());
+        // Same field split as Fossilize: tag = chars 8..24, hash = chars 24..40.
+        let hex = |s: &[u8]| std::str::from_utf8(s).ok().and_then(|s| u64::from_str_radix(s, 16).ok());
+        Some(Header { tag: hex(&head[8..24])?, hash: hex(&head[24..40])?, size: word(0), format: word(1), crc: word(2), raw_size: word(3) })
+    }
+
+    fn fits(&self, max: u32) -> bool {
+        self.size != 0 && self.size <= max && self.raw_size <= max
+    }
+
+    /// The decoded payload, or `None` if it fails its CRC, size or format checks.
+    fn decode(&self, stored: &[u8]) -> Option<Vec<u8>> {
+        match self.format {
+            _ if self.crc != 0 && crc32(stored) != self.crc => None,
+            FORMAT_NONE if self.raw_size == self.size => Some(stored.to_vec()),
+            FORMAT_DEFLATE => miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(stored, self.raw_size as usize)
+                .ok()
+                .filter(|out| out.len() == self.raw_size as usize),
+            _ => None,
+        }
+    }
+}
+
+/// The decoded payload of the entry `key` whose header starts at `offset` (as `scan`
+/// reports it), if it is at most `max` bytes stored and decoded and passes its checks.
+pub fn read_payload(file: &File, offset: u64, key: Key, max: u32) -> Option<Vec<u8>> {
+    let mut head = [0u8; HEADER_LEN];
+    file.read_exact_at(&mut head, offset).ok()?;
+    let h = Header::parse(&head)?;
+    if (h.tag, h.hash) != (key.0 as u64, key.1) || !h.fits(max) {
+        return None;
+    }
+    let mut stored = vec![0u8; h.size as usize];
+    file.read_exact_at(&mut stored, offset + HEADER_LEN as u64).ok()?;
+    h.decode(&stored)
 }
 
 /// CRC-32 (IEEE), as Fossilize stores it for each payload.
@@ -119,22 +158,27 @@ fn crc32(data: &[u8]) -> u32 {
 pub fn scan_file(
     path: &Path,
     want: impl Fn(u8) -> bool,
-    visit: impl FnMut(u8, u64, Option<&[u8]>) -> io::Result<()>,
+    visit: impl FnMut(u8, u64, u64, Option<&[u8]>) -> io::Result<()>,
 ) -> io::Result<()> {
     scan(File::open(path)?, want, visit)
 }
 
+/// Whether Fossilize's parser accepts a payload's JSON `version`.
+fn supported(version: u64) -> bool {
+    (MIN_VERSION as u64..=VERSION as u64).contains(&version)
+}
+
 /// Extracts (application, tag, hash) from an application blob link payload as Fossilize
 /// writes it: `{"version":6,"link":{"application":"<hex>","tag":N,"hash":"<hex>"}}`, keys in
-/// any order, whitespace allowed. Unknown, repeated or missing keys, escapes and trailing
-/// bytes are rejected.
+/// any order, whitespace allowed. A missing or unsupported version, unknown, repeated or
+/// missing keys, escapes and trailing bytes are rejected.
 pub fn parse_link(json: &[u8]) -> Option<(u64, u8, u64)> {
     let mut p = Json(json);
-    let (mut version, mut link) = (false, None);
+    let (mut version, mut link) = (None, None);
     p.object(|p, key| match key {
-        b"version" if !version => {
-            version = true;
-            p.number().map(drop)
+        b"version" if version.is_none() => {
+            version = Some(p.number()?);
+            Some(())
         }
         b"link" if link.is_none() => {
             let (mut app, mut tag, mut hash) = (None, None, None);
@@ -153,7 +197,25 @@ pub fn parse_link(json: &[u8]) -> Option<(u64, u8, u64)> {
         _ => None,
     })?;
     p.ws();
-    p.0.is_empty().then_some(link)?
+    (p.0.is_empty() && supported(version?)).then_some(link)?
+}
+
+/// Pipelines a pipeline payload needs replayed first, as Fossilize's parser resolves them:
+/// every non-zero `basePipelineHandle` and every entry of a `libraries` list (graphics
+/// pipeline libraries in `pNext`, raytracing `libraryInfo`), wherever they appear. They have
+/// the payload's own tag. `None` unless the payload is JSON with a supported `version`.
+pub fn pipeline_parents(json: &[u8]) -> Option<Vec<u64>> {
+    let mut p = Json(json);
+    let (mut version, mut parents) = (None, vec![]);
+    p.object(|p, key| match key {
+        b"version" if version.is_none() => {
+            version = Some(p.number()?);
+            Some(())
+        }
+        _ => p.value(key, &mut parents, 0),
+    })?;
+    p.ws();
+    (p.0.is_empty() && supported(version?)).then(|| parents.into_iter().filter(|&h| h != 0).collect())
 }
 
 /// Cursor over the small JSON subset `parse_link` accepts.
@@ -211,6 +273,52 @@ impl<'a> Json<'a> {
             self.eat(b',')?;
         }
     }
+
+    /// Any JSON value under `key`, collecting the hex handles of `basePipelineHandle` strings
+    /// and `libraries` arrays into `out`. Nesting is bounded so hostile input cannot
+    /// overflow the stack.
+    fn value(&mut self, key: &[u8], out: &mut Vec<u64>, depth: u32) -> Option<()> {
+        self.ws();
+        if depth > 64 {
+            return None;
+        }
+        match *self.0.first()? {
+            b'{' => self.object(|p, k| p.value(k, out, depth + 1)),
+            b'[' => {
+                self.eat(b'[')?;
+                if self.eat(b']').is_some() {
+                    return Some(());
+                }
+                loop {
+                    if key == b"libraries" {
+                        out.push(self.hex()?);
+                    } else {
+                        self.value(b"", out, depth + 1)?;
+                    }
+                    if self.eat(b']').is_some() {
+                        return Some(());
+                    }
+                    self.eat(b',')?;
+                }
+            }
+            b'"' if key == b"basePipelineHandle" => self.hex().map(|h| out.push(h)),
+            b'"' => {
+                // Any string, escapes included.
+                let mut i = 1;
+                while *self.0.get(i)? != b'"' {
+                    i += if self.0[i] == b'\\' { 2 } else { 1 };
+                }
+                self.0 = &self.0[i + 1..];
+                Some(())
+            }
+            _ => {
+                let n = self.0.iter().take_while(|c| c.is_ascii_alphanumeric() || b"+-.".contains(c)).count();
+                let word = &self.0[..n];
+                let number = word.first().is_some_and(|c| c.is_ascii_digit() || *c == b'-');
+                (number || matches!(word, b"true" | b"false" | b"null")).then(|| self.0 = &self.0[n..])
+            }
+        }
+    }
 }
 
 /// An archive of zero-size entries, the format Fossilize uses for whitelists and replayer caches.
@@ -258,7 +366,7 @@ pub mod tests {
 
     fn collect(data: Vec<u8>) -> io::Result<Vec<(u8, u64, Option<Vec<u8>>)>> {
         let mut seen = Vec::new();
-        scan(Cursor::new(data), |t| t == TAG_LINK, |t, h, p| {
+        scan(Cursor::new(data), |t| t == TAG_LINK, |t, h, _, p| {
             seen.push((t, h, p.map(|p| p.to_vec())));
             Ok(())
         })?;
@@ -293,6 +401,7 @@ pub mod tests {
     #[test]
     fn link_json_variants() {
         assert_eq!(parse_link(br#"{"link": {"application": "1f", "tag": 7, "hash": "02"}, "version": 6}"#), Some((0x1f, 7, 2)));
+        assert_eq!(parse_link(br#"{"version":5,"link":{"application":"1","tag":6,"hash":"2"}}"#), Some((1, 6, 2)));
         assert_eq!(parse_link(&link_json(0xfdff79ed289fe4e7, 6, 0xabc)), Some((0xfdff79ed289fe4e7, 6, 0xabc)));
         for decoy in [
             &b"{}"[..],
@@ -308,9 +417,37 @@ pub mod tests {
             br#"{"link":{"application":"1","tag":6.5,"hash":"2"}}"#,
             br#"{"link":{"application":"1","tag":6,"hash":"2"}} trailing"#,
             br#"{"link":{"application":"1","tag":6,"hash":"2"}"#,
+            br#"{"link":{"application":"1","tag":6,"hash":"2"}}"#,
+            br#"{"version":4,"link":{"application":"1","tag":6,"hash":"2"}}"#,
+            br#"{"version":7,"link":{"application":"1","tag":6,"hash":"2"}}"#,
         ] {
             assert_eq!(parse_link(decoy), None, "{}", String::from_utf8_lossy(decoy));
         }
+    }
+
+    #[test]
+    fn pipeline_parent_handles() {
+        // Shapes as Fossilize serialises them: base handle, graphics libraries in pNext,
+        // raytracing libraryInfo, plus strings with escapes and numbers it must skip.
+        let gfx = br#"{"version":6,"graphicsPipelines":{"00000000000000aa":{"flags":2048,"basePipelineHandle":"0000000000000000",
+            "pNext":[{"libraries":["00000000000000b1","00000000000000b2"],"sType":1000290000}],"x":[-1.5e-3,true,null,"a\"b"]}}}"#;
+        assert_eq!(pipeline_parents(gfx), Some(vec![0xb1, 0xb2]));
+        let derived = br#"{"version":5,"computePipelines":{"c":{"basePipelineHandle":"00000000000000c0","libraries":[]}}}"#;
+        assert_eq!(pipeline_parents(derived), Some(vec![0xc0]));
+        let rt = br#"{"version":6,"raytracingPipelines":{"d":{"libraryInfo":{"libraries":["d1"]},"basePipelineHandle":"0"}}}"#;
+        assert_eq!(pipeline_parents(rt), Some(vec![0xd1]));
+        for bad in [
+            &br#"{"graphicsPipelines":{}}"#[..],
+            br#"{"version":7,"graphicsPipelines":{}}"#,
+            br#"{"version":6,"graphicsPipelines":{"a":{"libraries":[1]}}}"#,
+            br#"{"version":6,"graphicsPipelines":{"a":{"basePipelineHandle":"zz"}}}"#,
+            br#"{"version":6,"graphicsPipelines":{"a":{}}"#,
+            br#"{"version":6} x"#,
+        ] {
+            assert_eq!(pipeline_parents(bad), None, "{}", String::from_utf8_lossy(bad));
+        }
+        let deep = format!(r#"{{"version":6,"a":{}{}}}"#, "[".repeat(100), "]".repeat(100));
+        assert_eq!(pipeline_parents(deep.as_bytes()), None);
     }
 
     #[test]
@@ -349,7 +486,7 @@ pub mod tests {
         let keys = vec![(6u8, 1u64), (7, u64::MAX), (9, 0x1234)];
         write_whitelist(&path, keys.clone()).unwrap();
         let mut back = Vec::new();
-        scan_file(&path, |_| true, |t, h, p| {
+        scan_file(&path, |_| true, |t, h, _, p| {
             assert!(p.is_none());
             back.push((t, h));
             Ok(())
