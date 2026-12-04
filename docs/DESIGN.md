@@ -1,0 +1,82 @@
+# Design and measurements
+
+All measurements are from one 28-thread machine with an RTX 3060 and NVIDIA driver 615.78, on 2026-12-04. The BeamNG.drive dataset is from app ID 284160. A game and Steam's own background replay were also running, so absolute times are noisy and pessimistic.
+
+## Where the time goes
+
+On a 12,043-pipeline database (app ID 895870), a cold driver cache and four replay threads produced the following accumulated timings.
+
+| Work | Measured time |
+| --- | --- |
+| Archive parsing | 0.038 s |
+| Creation of 4,608 shader modules | 0.068 s |
+| Pipeline creation | 67.1 s (64.05 s graphics + 3.05 s compute) |
+
+Driver pipeline creation accounts for over 99% of this measured replay work. Cache I/O, parsing, and serialisation account for little of it. The pipeline time sums work across threads, so use wall time for replay comparisons.
+
+## What already exists and what we reuse
+
+Fossilize already provides parallel master/slave replay, crash isolation, a replay whitelist, and a replayer cache that lets it skip pipelines already recorded as replayed. The wrapper uses Fossilize's own `FOSSILIZE_REPLAY_WRAPPER` hook and leaves pipeline creation to the replayer. Steam still selects the per-driver cache directories and Vulkan still populates its own on-disk driver cache. [ValveSoftware/Fossilize](https://github.com/ValveSoftware/Fossilize)
+
+Application links are already in the archive format. Upstream `fossilize_replay` does not consult them when choosing what to replay. `fossilize-prune` uses them. The wrapper reads the links and gives the existing replayer a pipeline-only whitelist. [ValveSoftware/Fossilize](https://github.com/ValveSoftware/Fossilize)
+
+## The idea
+
+Prioritise pipelines that the machine has captured during play, then use crowd database links as a signal for which other pipelines may be used. An application bucket is the set of distinct crowd pipelines linked to an application-info hash found in the local capture. Popularity counts distinct linked application-info hashes.
+
+### The BeamNG.drive database
+
+The 5.68 GB crowd archive `steam_pipeline_cache.foz` contains 1,788,194 pipelines (1,783,323 graphics, 4,870 compute, and 1 raytracing), 149,246 SPIR-V modules (9.8 GB uncompressed), 144,166 distinct shader-stage sets, 26 application-info records, and 1,986,718 application links.
+
+The machine captured 2,945 pipelines during play, about 0.16% of the crowd pipeline count. The crowd archive contains 2,936 of those pipelines. All 2,936 link to the machine's application-info hash, whose bucket contains 481,575 pipelines (27% of the crowd archive).
+
+Across all buckets, 22,584 pipelines (1.27%) link to at least two application-info hashes. That set contains 57.6% of the locally used pipelines. This result is promising and comes from one game on one machine.
+
+| Tier | Selection | Pipelines |
+| --- | --- | --- |
+| T0 | Personal capture | 2,945 |
+| T1 | Popular in the local bucket, excluding T0 | 6,884 |
+| T2 | Rest of the local bucket after T0 and T1 | 471,755 |
+| T3 | Stock replay with the original inputs | 1,788,194 in the crowd archive |
+
+If the local application hash is unknown, T1 uses popular pipelines from all buckets and T2 is empty. The measured first whitelist (T0 + T1) contains 9,829 entries, 0.55% of the crowd count, or 182× fewer entries by count.
+
+### Applying the whitelist
+
+In the tested Fossilize master/slave runs with two or more input databases, the master counted the replay whitelist but the slaves replayed from an unfiltered list. For T1 and T2 the wrapper therefore passes only the crowd database, removes the implicit-whitelist arguments for the local capture, and includes T0 hashes in its explicit whitelist. The nine pipelines found only in the local capture wait for T3, when the original argument list and both inputs return.
+
+The wrapper probes Fossilize with an empty archive to get the current Vulkan device's pipeline-cache UUID. It reads replayed pipeline keys from the matching replayer cache and its numbered siblings. The summary cache reuses scans when the database path, size, and modification time match.
+
+The first invocation starts at the lowest tier with pending tracked work, subject to the tier cap. The wrapper checks pending T1 and T2 keys across invocations. T0 keys enter either whitelist but do not contribute to the completion counter. When the count for the issued tier falls to at most 1% of the previous invocation's pending count, the wrapper treats the tier as finished. Failed or skipped pipelines never enter the replayer cache, so it also advances after three consecutive no-progress invocations. The recorded state is scoped to the replayer cache path and driver UUID. The default cap permits escalation to T3.
+
+### Replay times
+
+- **Measured, stock.** With a cold driver cache, eight threads and nice 19, stock replay completed 82,366 of 1,800,249 work items in 3,323 s before it was stopped. The driver cache had reached 2.9 GB at that 4.6% point.
+- **Extrapolated, stock.** Linear extrapolation gives roughly 20 hours for the full crowd database. Later pipelines may reuse compiled shaders more often, which would lower the total.
+- **Measured, first pass.** With a cold driver cache, four threads and nice 19, the T0 + T1 pass compiled 9,820 pipelines in 4 min 03 s with upstream Fossilize and zero crashes. With Steam's shipped `fossilize_replay` and `--spirv-val`, the same selection took 5 min 14 s for 10,049 work items.
+- **Estimated time to readiness.** The rounded comparison is about 4–5 minutes for the personal and popular set versus an extrapolated ~20 hours for all stock work, roughly 250–300× with half the threads. Nine personal pipelines are outside the crowd archive and wait for T3. Completing T0 through T2 covers 481,584 pipelines, about 27% of the stock count or 3.7× fewer by count. Full T2 replay was not timed.
+- **Measured planning overhead.** The 5.68 GB archive took 6.8 s to scan on a cold run. Cached planning took about 1.5 s. Both include the Vulkan device probe, which took about 0.7 s.
+
+## Ideas tested and rejected
+
+- **Deduplicate by shader-stage set.** Grouping 4,474 timed graphics pipelines in the smaller database by identical shader-stage sets produced 2,190 groups. Summing the slowest member of every group gives 54.1 s. All other members total 9.9 s, and the median cost for a member after the first is 0.01 ms. This is consistent with the NVIDIA driver already reusing compiled shaders across pipelines that differ only in fixed-function state. Taking only one member per set could save at most about 15% of the measured graphics time there. Mesa was not measured.
+- **Prioritise by archive position.** Local pipelines were distributed uniformly across crowd archive deciles. Position gave no useful signal for this game.
+
+## Speculative ideas (not built)
+
+| Idea | What to measure |
+| --- | --- |
+| Tune the popularity threshold across games and machines. | Compare coverage against held-out local captures, first-pass wall time, and replay work for several thresholds across games, GPUs, and driver versions. |
+| Share compiled driver caches between identical GPU and driver machines. | Measure cache acceptance, correctness, and startup savings on matching machines, and rejection or failure on near matches. Evaluate the security of importing untrusted driver blobs and compatibility across driver versions. |
+| Precompile at shader-stage level on Mesa with `VK_EXT_graphics_pipeline_library` or shader objects. | Measure driver support and cache reuse between precompile and actual game pipeline creation. Compare cold compile time and first-use stalls on RADV and ANV. |
+| Infer the application bucket before first launch. | Compare the predicted bucket with the eventual local application-info hashes. Measure selection coverage, time saved, and the work cost of a wrong prediction. |
+
+## How to reproduce the measurements
+
+The original analysis scripts live outside this repository. Use a copy of the local capture and the matching `steam_pipeline_cache.foz` for the following procedure.
+
+1. Run `vulkan-fudger stats --local <local.foz> <crowd.foz>` for object counts, application bucket sizes, the distinct popularity count, and tier sizes. For capture coverage, intersect local and crowd pipeline keys by resource tag and hash. Intersect the local keys with the keys linked to at least two distinct application-info hashes. For the archive-position test, tally the matching local keys by crowd archive decile.
+2. Use four threads and a cold driver cache on the smaller app ID 895870 archive. Record Fossilize's archive parse, shader module creation, and pipeline creation timings. Run `fossilize-replay --enable-pipeline-stats <output.csv> --num-threads 4 <db.foz>` for per-pipeline data on a driver that supports pipeline stats. Join timings to the recorded pipelines by hash, group by identical shader-stage sets, and sum the slowest member of each group and the remaining members separately.
+3. For the BeamNG.drive comparison, start each run with a cold driver cache and a fresh replayer cache using separate test paths. Record elapsed wall time, progress counters, and driver cache size. Run stock replay at nice 19 with eight threads, with the same two database inputs and implicit whitelist shape Steam uses. To extrapolate the observed slope, multiply elapsed time by the ratio of total to completed work items.
+4. Run the wrapper with the same Steam argument shape at nice 19 with four threads, using a fresh wrapper state directory so it issues T1. Set `FOSSILIZE_REPLAY_WRAPPER` to the built wrapper when running Fossilize by hand. Compare an upstream build and Steam's shipped binary with `--spirv-val`. Use distinct replayer cache paths across runs so Fossilize records progress independently. For a manual whitelist, generate it with `vulkan-fudger plan --local <local.foz> --tier 1 -o <whitelist.foz> <crowd.foz>` and pass the crowd database alone with `--on-disk-replay-whitelist <whitelist.foz> --on-disk-replay-whitelist-mask pipeline`.
+5. Compare `plan_ms` in the wrapper log with a fresh summary cache and a reused summary cache. Keep the input archives and driver fixed. Record wall time alongside work counts and report whether a game or another replayer was running, since this affects the comparison.

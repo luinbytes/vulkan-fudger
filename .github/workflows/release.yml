@@ -1,0 +1,81 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    env:
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.arch }}-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install Rust target
+        run: rustup target add "$TARGET"
+      - name: Test
+        run: cargo test --locked --target "$TARGET"
+      - name: Build and verify static binary
+        shell: bash
+        run: |
+          cargo build --locked --release --target "$TARGET"
+          binary="target/$TARGET/release/vulkan-fudger"
+          elf=$(readelf -lWd "$binary")
+          if grep -Eq '^[[:space:]]*INTERP[[:space:]]|\(NEEDED\)' <<< "$elf"; then
+            echo "Expected a static executable: $binary" >&2
+            exit 1
+          fi
+
+          mkdir dist
+          asset="vulkan-fudger-$ARCH-linux"
+          cp "$binary" "dist/$asset"
+          cd dist
+          sha256sum "$asset" > "$asset.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.arch }}
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          assets=()
+          for arch in x86_64 aarch64; do
+            asset="dist/vulkan-fudger-$arch-linux"
+            test -s "$asset"
+            test -s "$asset.sha256"
+            assets+=("$asset" "$asset.sha256")
+          done
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${assets[@]}"
+          fi
