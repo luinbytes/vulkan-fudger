@@ -52,8 +52,8 @@ All measurements come from one 28-thread machine with an RTX 3060 and NVIDIA dri
 
 | Result | Value | Basis |
 | --- | --- | --- |
-| Stock replay, 8 threads, nice 19 | 82,366 of 1,800,249 work items in 3,323 s. Driver cache reached 2.9 GB at 4.6%. | Measured |
-| Stock replay through the whole database | ~20 hours. Later pipelines could reuse compiled shaders more often and finish sooner. | Extrapolated |
+| Stock replay, 8 threads, nice 19 | Stopped unfinished after 27,393 s (7 h 36 min), with 919,563 of 1,905,485 work items done (48%). Parsed 808,960 graphics pipelines and compiled 800,912, with zero crashes. This is a lower bound on total stock time. | Measured |
+| Stock replay through the whole database | ~56,800 s (15.8 hours). Later pipelines could reuse compiled shaders more often and finish sooner. | Extrapolated |
 | First pass whitelist (T0 + T1) | 9,829 pipelines, 0.55% of the crowd database, or 182× fewer by count. | Measured by count |
 | First pass, upstream Fossilize, 4 threads, nice 19 | 9,820 pipelines in 4 min 03 s, zero crashes. | Measured |
 | First pass, Steam's shipped binary with `--spirv-val`, 4 threads, nice 19 | 10,049 work items in 5 min 14 s. | Measured |
@@ -87,5 +87,5 @@ A pipeline marked “skipped for now” can be replayed in a later pass. If it s
 - Adding parent pipelines was tested on synthetic archives only. No captured database on the test machine uses pipeline libraries or base pipelines.
 - Only NVIDIA proprietary was measured. Mesa (RADV/ANV) and Flatpak Steam are unverified. The selection approach is driver-agnostic by construction because it only changes which pipelines Fossilize is asked to replay. Gains depend on application links in each game's database. Databases without links pass through to stock behaviour unchanged.
 - Games whose crowd database is small gain little. The gain scales with how much of the database is other people's content.
-- The 100× figure describes first-pass time to readiness. Driver compile speed is unchanged.
+- The measured 87× lower bound and extrapolated 180× figure compare first-pass time to readiness, not total work done. Driver compile speed is unchanged.
 - While a whitelist is active, the local capture is not passed to Fossilize, so its shader modules are validated by `--spirv-val` like any other module. Pipelines present only in the local capture wait for the stock tier (T3). With `VULKAN_FUDGER_MAX_TIER=1` or `2`, those pipelines are never pre-compiled.

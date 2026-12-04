@@ -55,10 +55,10 @@ The first invocation starts at the lowest tier with pending tracked work, subjec
 
 ### Replay times
 
-- **Measured, stock.** With a cold driver cache, eight threads and nice 19, stock replay completed 82,366 of 1,800,249 work items in 3,323 s before it was stopped. The driver cache had reached 2.9 GB at that 4.6% point.
-- **Extrapolated, stock.** Linear extrapolation gives roughly 20 hours for the full crowd database. Later pipelines may reuse compiled shaders more often, which would lower the total.
+- **Measured, stock.** With a cold driver cache, eight threads and nice 19, stock replay was stopped unfinished after 27,393 s (7 h 36 min), with 919,563 of 1,905,485 work items done (48%). It parsed 808,960 graphics pipelines and compiled 800,912, with zero crashes. The elapsed time is a lower bound on total stock time.
+- **Extrapolated, stock.** Linear extrapolation gives roughly 56,800 s (15.8 hours) for the full crowd database. Later pipelines may reuse compiled shaders more often, which would lower the total.
 - **Measured, first pass.** With a cold driver cache, four threads and nice 19, the T0 + T1 pass compiled 9,820 pipelines in 4 min 03 s with upstream Fossilize and zero crashes. With Steam's shipped `fossilize_replay` and `--spirv-val`, the same selection took 5 min 14 s for 10,049 work items.
-- **Estimated time to readiness.** The rounded comparison is about 4–5 minutes for the personal and popular set versus an extrapolated ~20 hours for all stock work, roughly 250–300× with half the threads. Nine personal pipelines are outside the crowd archive and wait for T3. Completing T0 through T2 covers 481,584 pipelines, about 27% of the stock count or 3.7× fewer by count. Full T2 replay was not timed.
+- **Estimated time to readiness.** Compared with the 314 s Steam first pass, the measured stock time is an 87× lower bound and the extrapolated stock time is about 180×, with half the threads on the first pass. This compares time until the pipelines this machine uses are ready, not total work done. Nine personal pipelines are outside the crowd archive and wait for T3. Completing T0 through T2 covers 481,584 pipelines, about 27% of the stock count or 3.7× fewer by count. Full T2 replay was not timed.
 - **Measured planning overhead.** In the planner process, a cold run on the 5.68 GB archive took 4.2 s. Cached runs took 0.8–1.0 s, and one cached run right after a full replay took 4.7 s. All include the Vulkan device probe. Peak resident memory was about 220 MiB, inside the planner's 2 GiB address-space limit.
 
 ## Ideas tested and rejected
