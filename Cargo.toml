@@ -6,6 +6,7 @@ description = "Prioritising wrapper for Steam's Fossilize shader pre-caching"
 license = "MIT"
 
 [dependencies]
+libc = "0.2"
 miniz_oxide = "0.8"
 
 [profile.release]
