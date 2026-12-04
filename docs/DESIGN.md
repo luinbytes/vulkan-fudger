@@ -18,7 +18,7 @@ Driver pipeline creation accounts for over 99% of this measured replay work. Cac
 
 Fossilize already provides parallel master/slave replay, crash isolation, a replay whitelist, and a replayer cache that lets it skip pipelines already recorded as replayed. The wrapper uses Fossilize's own `FOSSILIZE_REPLAY_WRAPPER` hook and leaves pipeline creation to the replayer. Steam still selects the per-driver cache directories and Vulkan still populates its own on-disk driver cache. [ValveSoftware/Fossilize](https://github.com/ValveSoftware/Fossilize)
 
-Application links are already in the archive format. Upstream `fossilize_replay` does not consult them when choosing what to replay. `fossilize-prune` uses them. The wrapper reads the links and gives the existing replayer a pipeline-only whitelist. [ValveSoftware/Fossilize](https://github.com/ValveSoftware/Fossilize)
+Application links are already in the archive format. Upstream `fossilize_replay` does not consult them when choosing what to replay. `fossilize-prune` uses them. The wrapper reads the links and gives the existing replayer a whitelist of pipelines plus the machine's own application-info record. [ValveSoftware/Fossilize](https://github.com/ValveSoftware/Fossilize)
 
 ## The idea
 
@@ -45,9 +45,11 @@ If the local application hash is unknown, T1 uses popular pipelines from all buc
 
 In the tested Fossilize master/slave runs with two or more input databases, the master counted the replay whitelist but the slaves replayed from an unfiltered list. For T1 and T2 the wrapper therefore passes only the crowd database, removes the implicit-whitelist arguments for the local capture, and includes T0 hashes in its explicit whitelist. The nine pipelines found only in the local capture wait for T3, when the original argument list and both inputs return.
 
-The wrapper probes Fossilize with an empty archive to get the current Vulkan device's pipeline-cache UUID. It reads replayed pipeline keys from the matching replayer cache and its numbered siblings. The summary cache reuses scans when the database path, size, and modification time match.
+Fossilize creates its Vulkan device from the first application-info record it replays, in hash order. Dropping the local capture would leave that choice to the crowd archive's 26 records. The whitelist therefore also covers application info (mask `2c1`: tags 0, 6, 7 and 9) and lists only this machine's records. If none of them is in the crowd archive, the wrapper passes through. With the upstream replayer, mask `pipeline` replayed all 26 records and created the device from another user's (`BeamNG GFX2`, API 1.4). Mask `2c1` replayed only the local record (`BeamNG`, API 1.3).
 
-The first invocation starts at the lowest tier with pending tracked work, subject to the tier cap. The wrapper checks pending T1 and T2 keys across invocations. T0 keys enter either whitelist but do not contribute to the completion counter. When the count for the issued tier falls to at most 1% of the previous invocation's pending count, the wrapper treats the tier as finished. Failed or skipped pipelines never enter the replayer cache, so it also advances after three consecutive no-progress invocations. The recorded state is scoped to the replayer cache path and driver UUID. The default cap permits escalation to T3.
+The wrapper probes Fossilize with an empty archive to get the current Vulkan device's pipeline-cache UUID. It reads replayed pipeline keys from the matching replayer cache and its numbered siblings. The summary cache reuses scans when the database path, device, inode, size, and modification time match. A database that changes while it is scanned is not used.
+
+The first invocation starts at the lowest tier with pending tracked work, subject to the tier cap. The wrapper checks pending T1 and T2 keys across invocations. T0 keys enter either whitelist but do not contribute to the completion counter. When the count for the issued tier falls to at most 1% of the previous invocation's pending count, the wrapper treats the tier as finished. Failed or skipped pipelines never enter the replayer cache, so it also advances after three consecutive no-progress invocations. The recorded state is keyed by the canonical replayer cache path and driver UUID and is updated under a file lock. A tier is issued at most eight times before the wrapper escalates regardless of progress. Unreadable or invalid state is replaced by a stock-replay record instead of restarting at T1. The default cap permits escalation to T3.
 
 ### Replay times
 
@@ -55,7 +57,7 @@ The first invocation starts at the lowest tier with pending tracked work, subjec
 - **Extrapolated, stock.** Linear extrapolation gives roughly 20 hours for the full crowd database. Later pipelines may reuse compiled shaders more often, which would lower the total.
 - **Measured, first pass.** With a cold driver cache, four threads and nice 19, the T0 + T1 pass compiled 9,820 pipelines in 4 min 03 s with upstream Fossilize and zero crashes. With Steam's shipped `fossilize_replay` and `--spirv-val`, the same selection took 5 min 14 s for 10,049 work items.
 - **Estimated time to readiness.** The rounded comparison is about 4–5 minutes for the personal and popular set versus an extrapolated ~20 hours for all stock work, roughly 250–300× with half the threads. Nine personal pipelines are outside the crowd archive and wait for T3. Completing T0 through T2 covers 481,584 pipelines, about 27% of the stock count or 3.7× fewer by count. Full T2 replay was not timed.
-- **Measured planning overhead.** The 5.68 GB archive took 6.8 s to scan on a cold run. Cached planning took about 1.5 s. Both include the Vulkan device probe, which took about 0.7 s.
+- **Measured planning overhead.** In the planner process, a cold run on the 5.68 GB archive took 4.2 s. Cached runs took 0.8–1.0 s, and one cached run right after a full replay took 4.7 s. All include the Vulkan device probe. Peak resident memory was about 220 MiB, inside the planner's 2 GiB address-space limit.
 
 ## Ideas tested and rejected
 
