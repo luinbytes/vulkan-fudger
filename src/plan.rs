@@ -223,30 +223,42 @@ pub fn replayed(base: &str, uuid: &str) -> io::Result<HashSet<Key>> {
     Ok(done)
 }
 
-/// Escalation state for one replayer cache: the tier last issued and how much work in
-/// tiers <= that tier was pending when it was issued.
+/// Escalation state for one replayer cache: the tier last issued, how much work in tiers
+/// <= that tier was pending when it was issued, and how many invocations in a row it made
+/// no progress.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Issued {
     pub tier: u8,
     pub pending: u64,
+    pub strikes: u8,
 }
 
-/// Picks the tier to issue (1, 2, or 3 = no whitelist). Stays at or above the last issued
-/// tier, and escalates when that tier made no progress since it was issued, or when at most
-/// 1% of it is left: pipelines that fail or are skipped are never recorded as replayed,
-/// so a finished tier always keeps a few leftovers that must not pin us below `max`.
+/// Consecutive no-progress invocations before escalating. Steam often kills a replay as
+/// soon as a game starts, so a single run without progress proves nothing.
+const STRIKES: u8 = 3;
+
+/// Picks the tier to issue (1, 2, or 3 = no whitelist). Never drops below the last issued
+/// tier. Escalates when at most 1% of the issued tier is left (pipelines that fail or are
+/// skipped are never recorded as replayed, so a finished tier keeps a few leftovers), or
+/// after `STRIKES` invocations without progress, so nothing can pin us below `max`.
 pub fn choose_tier(p1: u64, p2: u64, prev: Option<Issued>, max: u8) -> Issued {
     let upto = |k: u8| if k <= 1 { p1 } else { p1 + p2 };
     let lowest = if p1 > 0 { 1 } else if p2 > 0 { 2 } else { 3 };
-    let tier = match prev {
+    let (tier, strikes) = match prev {
         Some(s) if s.tier >= lowest => {
             let left = upto(s.tier);
-            if s.tier >= 3 || (left < s.pending && left * 100 > s.pending) { s.tier } else { s.tier + 1 }
+            if s.tier >= 3 || (left < s.pending && left * 100 > s.pending) {
+                (s.tier, 0)
+            } else if left * 100 <= s.pending || s.strikes + 1 >= STRIKES {
+                (s.tier + 1, 0)
+            } else {
+                (s.tier, s.strikes + 1)
+            }
         }
-        _ => lowest,
-    }
-    .min(max);
-    Issued { tier, pending: upto(tier) }
+        _ => (lowest, 0),
+    };
+    let tier = tier.min(max);
+    Issued { tier, pending: upto(tier), strikes }
 }
 
 #[cfg(test)]
@@ -294,27 +306,29 @@ mod tests {
 
     #[test]
     fn escalation() {
-        let i = |tier, pending| Some(Issued { tier, pending });
+        let i = |tier, pending, strikes| Some(Issued { tier, pending, strikes });
         // Fresh: lowest tier with work.
-        assert_eq!(choose_tier(10, 5, None, 3), Issued { tier: 1, pending: 10 });
+        assert_eq!(choose_tier(10, 5, None, 3), Issued { tier: 1, pending: 10, strikes: 0 });
         assert_eq!(choose_tier(0, 5, None, 3).tier, 2);
         assert_eq!(choose_tier(0, 0, None, 3).tier, 3);
         // Progress on the issued tier: stay.
-        assert_eq!(choose_tier(4, 5, i(1, 10), 3).tier, 1);
-        // No progress (e.g. pipelines that never get recorded): escalate.
-        assert_eq!(choose_tier(4, 5, i(1, 4), 3), Issued { tier: 2, pending: 9 });
-        assert_eq!(choose_tier(4, 5, i(2, 9), 3).tier, 3);
-        // Essentially finished (<= 1% left, e.g. skipped pipelines): escalate.
-        assert_eq!(choose_tier(20, 5, i(1, 6884), 3).tier, 2);
-        assert_eq!(choose_tier(69, 5, i(1, 6884), 3).tier, 1);
+        assert_eq!(choose_tier(4, 5, i(1, 10, 2), 3), Issued { tier: 1, pending: 4, strikes: 0 });
+        // No progress (interrupted run, or pipelines that never get recorded): strike, then escalate.
+        assert_eq!(choose_tier(4, 5, i(1, 4, 0), 3), Issued { tier: 1, pending: 4, strikes: 1 });
+        assert_eq!(choose_tier(4, 5, i(1, 4, 1), 3).strikes, 2);
+        assert_eq!(choose_tier(4, 5, i(1, 4, 2), 3), Issued { tier: 2, pending: 9, strikes: 0 });
+        assert_eq!(choose_tier(4, 5, i(2, 9, 2), 3).tier, 3);
+        // Essentially finished (<= 1% left, e.g. skipped pipelines): escalate at once.
+        assert_eq!(choose_tier(20, 5, i(1, 6884, 0), 3).tier, 2);
+        assert_eq!(choose_tier(69, 5, i(1, 6884, 0), 3).tier, 1);
         // Never drop below an escalated tier while a lower tier is stuck.
-        assert_eq!(choose_tier(4, 1, i(2, 9), 3).tier, 2);
+        assert_eq!(choose_tier(4, 1, i(2, 9, 0), 3).tier, 2);
         // Lower tiers finished: move up even without state.
-        assert_eq!(choose_tier(0, 5, i(1, 10), 3).tier, 2);
+        assert_eq!(choose_tier(0, 5, i(1, 10, 0), 3).tier, 2);
         // Passthrough is sticky.
-        assert_eq!(choose_tier(3, 0, i(3, 3), 3).tier, 3);
+        assert_eq!(choose_tier(3, 0, i(3, 3, 0), 3).tier, 3);
         // Capped: everything done still issues the tier-2 whitelist.
-        assert_eq!(choose_tier(0, 0, i(2, 9), 2).tier, 2);
+        assert_eq!(choose_tier(0, 0, i(2, 9, 0), 2).tier, 2);
         assert_eq!(choose_tier(0, 0, None, 2).tier, 2);
     }
 

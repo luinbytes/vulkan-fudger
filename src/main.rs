@@ -159,8 +159,9 @@ fn decide(original: &OsStr, args: &[OsString]) -> Result<Decision, String> {
     let prev = read_state(&state_path, &uuid);
     let issued = plan::choose_tier(p1, p2, prev, max);
     let line = format!(
-        "tier={} t0={} t1={} t2={} pending1={p1} pending2={p2} replayed={} total={} uuid={uuid} cache={} plan_ms={}",
+        "tier={} strikes={} t0={} t1={} t2={} pending1={p1} pending2={p2} replayed={} total={} uuid={uuid} cache={} plan_ms={}",
         issued.tier,
+        issued.strikes,
         tiers.t0.len(),
         tiers.t1.len(),
         tiers.t2.len(),
@@ -173,7 +174,7 @@ fn decide(original: &OsStr, args: &[OsString]) -> Result<Decision, String> {
     if issued.tier < 3 {
         foz::write_whitelist(&wl, tiers.upto(issued.tier)).map_err(|e| format!("{}: {e}", wl.display()))?;
     }
-    write_atomic(&state_path, |f| writeln!(f, "{uuid} {} {}", issued.tier, issued.pending))
+    write_atomic(&state_path, |f| writeln!(f, "{uuid} {} {} {}", issued.tier, issued.pending, issued.strikes))
         .map_err(|e| format!("{}: {e}", state_path.display()))?;
     if issued.tier >= 3 {
         return Ok(Decision::PassThrough(line));
@@ -189,7 +190,7 @@ fn read_state(path: &Path, uuid: &str) -> Option<plan::Issued> {
     let s = std::fs::read_to_string(path).ok()?;
     let mut f = s.split_whitespace();
     (f.next()? == uuid).then_some(())?;
-    Some(plan::Issued { tier: f.next()?.parse().ok()?, pending: f.next()?.parse().ok()? })
+    Some(plan::Issued { tier: f.next()?.parse().ok()?, pending: f.next()?.parse().ok()?, strikes: f.next()?.parse().ok()? })
 }
 
 /// The driver's pipelineCacheUUID as Fossilize spells it in replayer cache file names.
