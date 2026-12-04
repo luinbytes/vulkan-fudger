@@ -1,0 +1,4 @@
+# Steam runs fossilize_replay inside its runtime (foreign LD_LIBRARY_PATH, old glibc),
+# so the wrapper must not depend on any shared library.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]
