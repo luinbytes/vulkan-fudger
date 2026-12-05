@@ -148,11 +148,11 @@ fn flatpak_hint(p: &Paths, cmd: &str) -> String {
     let copy = p.flatpak_app.join(".local/bin/vulkan-fudger");
     let mut hint = format!("Flatpak Steam ({FLATPAK_STEAM}) found; {cmd} does not change it.");
     if copy.symlink_metadata().is_ok() {
-        hint += &format!(" {} is from an earlier install and was left as it is.", copy.display());
+        hint += &format!(" A file is already at {}. Check it before replacing it.", copy.display());
     }
     if cmd == "install" {
         hint += &format!(
-            " To hook it as well, run:\n  mkdir -p {}\n  cp {} {}\n  flatpak override --user --env={WRAPPER_ENV}={} {FLATPAK_STEAM}\nRepeat the cp after each upgrade.",
+            " Use GNU cp when running these commands to hook it as well.\n  mkdir -p {}\n  cp -nT {} {}\n  flatpak override --user --env={WRAPPER_ENV}={} {FLATPAK_STEAM}\nTo upgrade, check the existing copy and move it away before rerunning the copy command.",
             sh(copy.parent().unwrap()),
             sh(&p.bin),
             sh(&copy),
@@ -494,6 +494,7 @@ mod tests {
         let copy = p.flatpak_app.join(".local/bin/vulkan-fudger");
         let hint = flatpak_hint(&p, "install");
         assert!(hint.contains(&format!("--env={WRAPPER_ENV}={} {FLATPAK_STEAM}", sh(&copy))), "{hint}");
+        assert!(hint.contains(&format!("\n  cp -nT {} {}\n", sh(&p.bin), sh(&copy))), "{hint}");
         assert!(flatpak_hint(&p, "uninstall").contains(&format!("rm {}", sh(&copy))));
         assert_eq!(sh(Path::new("/a b/it's")), r"'/a b/it'\''s'");
         // Neither plan touches the app directory.
@@ -502,6 +503,10 @@ mod tests {
         apply(&install_actions(&p, &exe).unwrap()).unwrap();
         apply(&uninstall_actions(&p).unwrap()).unwrap();
         assert_eq!(std::fs::read_dir(&p.flatpak_app).unwrap().count(), 0);
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&exe, &copy).unwrap();
+        let hint = flatpak_hint(&p, "install");
+        assert!(hint.contains(&format!("A file is already at {}. Check it before replacing it.", copy.display())), "{hint}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

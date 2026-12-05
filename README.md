@@ -43,15 +43,15 @@ Uninstall changes nothing and exits with an error if the environment.d file diff
 
 ### Flatpak Steam
 
-Install and uninstall never change Flatpak Steam or run `flatpak`. When they find `~/.var/app/com.valvesoftware.Steam` or a Flatpak installation of it, they print the commands to run by hand. To hook it, copy the binary into its app directory, which the sandbox sees at the same path, and set a per-user override:
+Install and uninstall never change Flatpak Steam or run `flatpak`. When they find `~/.var/app/com.valvesoftware.Steam` or a Flatpak installation of it, they print the commands to run by hand. Use GNU `cp` to copy the binary into the app directory, which the sandbox sees at the same path, then set a per-user override.
 
 ```sh
 mkdir -p ~/.var/app/com.valvesoftware.Steam/.local/bin
-cp ~/.local/bin/vulkan-fudger ~/.var/app/com.valvesoftware.Steam/.local/bin/vulkan-fudger
+cp -nT ~/.local/bin/vulkan-fudger ~/.var/app/com.valvesoftware.Steam/.local/bin/vulkan-fudger
 flatpak override --user --env=FOSSILIZE_REPLAY_WRAPPER="$HOME/.var/app/com.valvesoftware.Steam/.local/bin/vulkan-fudger" com.valvesoftware.Steam
 ```
 
-Repeat the copy after each upgrade. To undo it, list the overrides with `flatpak override --user --show com.valvesoftware.Steam`. If the `FOSSILIZE_REPLAY_WRAPPER` line is the only one, `flatpak override --user --reset com.valvesoftware.Steam` removes it. Otherwise delete just that line from `~/.local/share/flatpak/overrides/com.valvesoftware.Steam`. Do not use `--unset-env`, which keeps an entry that unsets the variable. Then delete the copy. Version 0.1.0 set this up automatically. Later versions leave that copy and override as they are, so update or remove them by hand.
+If a file is already at `~/.var/app/com.valvesoftware.Steam/.local/bin/vulkan-fudger`, check it before replacing it. To upgrade, check the existing copy and move it away before rerunning the copy command. To undo it, list the overrides with `flatpak override --user --show com.valvesoftware.Steam`. If the `FOSSILIZE_REPLAY_WRAPPER` line is the only one, `flatpak override --user --reset com.valvesoftware.Steam` removes it. Otherwise delete just that line from `~/.local/share/flatpak/overrides/com.valvesoftware.Steam`. Do not use `--unset-env`, which keeps an entry that unsets the variable. Then delete the copy. Version 0.1.0 set this up automatically. Later versions leave that copy and override as they are, so update or remove them by hand.
 
 Set `VULKAN_FUDGER_DISABLE=1` in Steam's environment to use stock replay. Set `VULKAN_FUDGER_MAX_TIER=1`, `2`, or `3` there to cap escalation. The default is `3`. With a cap of `1` or `2`, the wrapper keeps requesting that capped tier after it runs out of tracked work.
 
