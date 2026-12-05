@@ -16,6 +16,8 @@ struct Paths {
     flatpak_log: PathBuf,
     /// Flatpak's per-user installation, where `flatpak override --user` writes.
     flatpak_user: PathBuf,
+    /// Flatpak Steam's override file in it.
+    flatpak_override: PathBuf,
 }
 
 fn paths() -> Result<Paths, String> {
@@ -24,13 +26,15 @@ fn paths() -> Result<Paths, String> {
     let config = abs("XDG_CONFIG_HOME").unwrap_or(home.join(".config"));
     let data = abs("XDG_DATA_HOME").unwrap_or(home.join(".local/share"));
     let app = home.join(".var/app").join(FLATPAK_STEAM);
+    let flatpak_user = abs("FLATPAK_USER_DIR").unwrap_or(data.join("flatpak"));
     Ok(Paths {
         home: home.clone(),
         bin: home.join(".local/bin/vulkan-fudger"),
         conf: config.join("environment.d/50-vulkan-fudger.conf"),
         flatpak_bin: app.join(".local/bin/vulkan-fudger"),
         flatpak_log: app.join("cache/vulkan-fudger/log"),
-        flatpak_user: abs("FLATPAK_USER_DIR").unwrap_or(data.join("flatpak")),
+        flatpak_override: flatpak_user.join("overrides").join(FLATPAK_STEAM),
+        flatpak_user,
     })
 }
 
@@ -126,10 +130,49 @@ fn flatpak_steam_installed(p: &Paths) -> bool {
     [Path::new("/var/lib/flatpak"), &p.flatpak_user].iter().any(|d| d.join("app").join(FLATPAK_STEAM).is_dir())
 }
 
-fn flatpak_override_value() -> Option<String> {
-    let out = Command::new("flatpak").args(["override", "--user", "--show", FLATPAK_STEAM]).output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.lines().find_map(|l| l.trim().strip_prefix(&format!("{WRAPPER_ENV}=")).map(String::from))
+/// Flatpak Steam's per-user override file, read directly: `flatpak override --show` reports
+/// an unreadable file as no override, and Flatpak has no command that removes one variable.
+fn read_override(p: &Paths) -> Result<Option<String>, String> {
+    match read_regular(&p.flatpak_override, 1 << 20) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        r => r.and_then(|d| String::from_utf8(d).map_err(std::io::Error::other)).map(Some),
+    }
+    .map_err(|e| format!("{}: {e}", p.flatpak_override.display()))
+}
+
+/// The line index and value of the last `FOSSILIZE_REPLAY_WRAPPER` key in the override
+/// file's `[Environment]` group.
+fn override_entry(text: &str) -> Option<(usize, &str)> {
+    let (mut env, mut found) = (false, None);
+    for (i, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            env = line == "[Environment]";
+        } else if let Some((k, v)) = line.split_once('=')
+            && env
+            && k.trim_end() == WRAPPER_ENV
+        {
+            found = Some((i, v.trim_start()));
+        }
+    }
+    found
+}
+
+/// The wrapper Flatpak Steam's override sets. An empty value only unsets the variable.
+fn flatpak_override_value(p: &Paths) -> Result<Option<String>, String> {
+    Ok(read_override(p)?.and_then(|t| override_entry(&t).map(|(_, v)| v.to_string())).filter(|v| !v.is_empty()))
+}
+
+/// Uninstall's edit of the override file: drop our entry if it still points at our copy.
+fn override_removal(p: &Paths) -> Result<Option<Action>, String> {
+    let Some(text) = read_override(p)? else { return Ok(None) };
+    match override_entry(&text) {
+        Some((i, v)) if Path::new(v) == p.flatpak_bin => {
+            let rest: String = text.lines().enumerate().filter(|&(j, _)| j != i).map(|(_, l)| format!("{l}\n")).collect();
+            Ok(Some(Action::Write(p.flatpak_override.clone(), rest)))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// The environment.d file install writes: the installed binary's digest, then the hook.
@@ -171,6 +214,9 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
     if cmd == "status" {
         return status(&p, flatpak);
     }
+    // Uninstall also cleans up after Flatpak Steam itself was removed.
+    let flatpak = flatpak
+        || (cmd == "uninstall" && [&p.flatpak_bin, &p.flatpak_override].iter().any(|f| f.symlink_metadata().is_ok()));
     let mut targets = vec![&p.bin, &p.conf];
     if flatpak {
         targets.extend([&p.flatpak_bin, &p.flatpak_user]);
@@ -185,7 +231,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
         let recorded = read_regular(&p.conf, 64 << 10).ok().and_then(|c| installed_digest(&c, &p.bin));
         if flatpak {
             // Never take over a wrapper someone else configured.
-            if let Some(v) = flatpak_override_value().filter(|v| Path::new(v) != p.flatpak_bin) {
+            if let Some(v) = flatpak_override_value(&p)?.filter(|v| Path::new(v) != p.flatpak_bin) {
                 return Err(format!("Flatpak Steam already has the override {WRAPPER_ENV}={v}; not replacing it."));
             }
         }
@@ -230,15 +276,13 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
                 println!("leaving {}: it is not what install writes; remove {WRAPPER_ENV} from it yourself", p.conf.display())
             }
         }
-        // Only undo an override that points at our copy.
-        if flatpak && flatpak_override_value().as_deref() == Some(&*p.flatpak_bin.to_string_lossy()) {
-            actions.push(Action::Run(vec![
-                "flatpak".into(),
-                "override".into(),
-                "--user".into(),
-                format!("--unset-env={WRAPPER_ENV}"),
-                FLATPAK_STEAM.into(),
-            ]));
+        // Only remove an override that points at our copy, and only that entry: `flatpak
+        // override --unset-env` would persist an instruction that also hides an inherited value.
+        if flatpak {
+            match override_removal(&p) {
+                Ok(a) => actions.extend(a),
+                Err(e) => println!("leaving the Flatpak override: {e}"),
+            }
         }
     }
     if actions.is_empty() {
@@ -272,9 +316,10 @@ fn status(p: &Paths, flatpak: bool) -> Result<(), String> {
         Err(_) => println!("active in this environment: no (log out and back in, or restart Steam from a shell with {WRAPPER_ENV} set)"),
     }
     if flatpak {
-        match flatpak_override_value() {
-            Some(v) => println!("flatpak Steam override: {WRAPPER_ENV}={v}"),
-            None => println!("flatpak Steam override: none"),
+        match flatpak_override_value(p) {
+            Ok(Some(v)) => println!("flatpak Steam override: {WRAPPER_ENV}={v}"),
+            Ok(None) => println!("flatpak Steam override: none"),
+            Err(e) => println!("flatpak Steam override: unreadable ({e})"),
         }
     }
     for log in [crate::cache_path()?.join("log"), p.flatpak_log.clone()] {
@@ -351,6 +396,48 @@ mod tests {
         std::fs::remove_file(&bin).unwrap();
         std::os::unix::fs::symlink(dir.join("elsewhere"), &bin).unwrap();
         assert!(may_replace(&bin, &new, None).is_err(), "dangling symlink");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn flatpak_override_only_our_entry() {
+        let dir = temp_dir("override");
+        let user = dir.join("fp");
+        let p = Paths {
+            home: dir.clone(),
+            bin: dir.join("bin"),
+            conf: dir.join("conf"),
+            flatpak_bin: dir.join("app/vulkan-fudger"),
+            flatpak_log: dir.join("log"),
+            flatpak_override: user.join("overrides").join(FLATPAK_STEAM),
+            flatpak_user: user,
+        };
+        std::fs::create_dir_all(p.flatpak_override.parent().unwrap()).unwrap();
+        let ours = format!("{WRAPPER_ENV}={}", p.flatpak_bin.display());
+        let set = |text: &str| std::fs::write(&p.flatpak_override, text).unwrap();
+        let removal = || match override_removal(&p).unwrap() {
+            Some(Action::Write(path, text)) if path == p.flatpak_override => Some(text),
+            None => None,
+            _ => panic!("unexpected action"),
+        };
+        assert_eq!((flatpak_override_value(&p), removal()), (Ok(None), None), "no file");
+        // As `flatpak override --user --env` writes it next to other settings: only our line goes.
+        set(&format!("[Context]\nfilesystems=home;\n\n[Environment]\nOTHER=1\n{ours}\n"));
+        assert_eq!(flatpak_override_value(&p).unwrap().as_deref(), Some(&*p.flatpak_bin.to_string_lossy()));
+        assert_eq!(removal().as_deref(), Some("[Context]\nfilesystems=home;\n\n[Environment]\nOTHER=1\n"));
+        // Someone else's wrapper, or our key outside [Environment]: left alone.
+        set(&format!("[Environment]\n{WRAPPER_ENV}=/other\n"));
+        assert_eq!((flatpak_override_value(&p).unwrap().as_deref(), removal()), (Some("/other"), None));
+        set(&format!("[Context]\n{ours}\n"));
+        assert_eq!((flatpak_override_value(&p), removal()), (Ok(None), None));
+        // What `--unset-env` leaves: no wrapper to take over.
+        set(&format!("[Environment]\n{WRAPPER_ENV}=\n\n[Context]\nunset-environment={WRAPPER_ENV};\n"));
+        assert_eq!((flatpak_override_value(&p), removal()), (Ok(None), None));
+        // An unreadable file is an error, not "no override".
+        std::fs::remove_file(&p.flatpak_override).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &p.flatpak_override).unwrap();
+        assert!(flatpak_override_value(&p).is_err());
+        assert!(override_removal(&p).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
