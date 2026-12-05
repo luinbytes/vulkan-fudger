@@ -200,9 +200,8 @@ fn install_actions(p: &Paths, exe: &Path) -> Result<Vec<Action>, String> {
     let digest = file_digest(exe).ok_or(format!("cannot read {}", exe.display()))?;
     let old = match read_regular(&p.conf, 64 << 10) {
         Ok(c) => Some(installed_digest(&c, &p.bin).ok_or(format!(
-            "{} already exists with other content; not replacing it. Remove it or add `{WRAPPER_ENV}={}` to it yourself, then rerun.",
-            p.conf.display(),
-            p.bin.display()
+            "{} already exists with other content. Move it away, then rerun install.",
+            p.conf.display()
         ))?),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("{}: {e}", p.conf.display())),
@@ -217,11 +216,8 @@ fn install_actions(p: &Paths, exe: &Path) -> Result<Vec<Action>, String> {
     Ok(actions)
 }
 
-/// Uninstall's steps: the environment.d file, and only after it the binary if it is the one
-/// install recorded, byte for byte, so no hook outlives its binary. Changes nothing unless
-/// the environment.d file is absent or exactly what install writes.
+/// Removes a verified environment.d file first, then its matching binary.
 fn uninstall_actions(p: &Paths) -> Result<Vec<Action>, String> {
-    let mut actions = vec![];
     let recorded = match read_regular(&p.conf, 64 << 10) {
         Ok(c) => Some(installed_digest(&c, &p.bin).ok_or(format!(
             "{} is not exactly what install writes, so it was edited; changing nothing. Remove {WRAPPER_ENV} from it yourself, and {} if you no longer need it.",
@@ -231,17 +227,20 @@ fn uninstall_actions(p: &Paths) -> Result<Vec<Action>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("{}: {e}", p.conf.display())),
     };
-    if recorded.is_some() {
-        actions.push(Action::Remove(p.conf.clone()));
+    if let Some(recorded) = recorded {
+        if file_digest(&p.bin).as_deref() != Some(recorded.as_str()) {
+            return Err(format!(
+                "The binary at {} is missing or could not be verified against the digest in {}. Remove {WRAPPER_ENV} from that file by hand, and remove the binary by hand if you no longer need it.",
+                p.bin.display(),
+                p.conf.display()
+            ));
+        }
+        return Ok(vec![Action::Remove(p.conf.clone()), Action::Remove(p.bin.clone())]);
     }
     if p.bin.exists() {
-        if recorded.is_some() && file_digest(&p.bin) == recorded {
-            actions.push(Action::Remove(p.bin.clone()));
-        } else {
-            println!("leaving {}: it is not the binary install recorded; remove it yourself", p.bin.display());
-        }
+        println!("leaving {}: it is not the binary install recorded; remove it yourself", p.bin.display());
     }
-    Ok(actions)
+    Ok(vec![])
 }
 
 /// Prints `actions` and, unless `dry_run`, applies them in order. A failure undoes the binary
@@ -278,7 +277,11 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
     }
     execute(&actions, dry_run)?;
     if !actions.is_empty() {
-        println!("Log out and back in (or restart Steam from a shell where {WRAPPER_ENV} is set/unset) for this to take effect.");
+        if cmd == "uninstall" {
+            println!("After uninstall, {WRAPPER_ENV} stays set in the current login session until the next login. Fossilize falls back to stock replay in the meantime.");
+        } else {
+            println!("Log out and back in (or restart Steam from a shell where {WRAPPER_ENV} is set) for this to take effect.");
+        }
     }
     if flatpak_steam(&p) {
         println!("{}", flatpak_hint(&p, cmd));
@@ -356,6 +359,31 @@ mod tests {
         for other in [format!("{old}OTHER=1\n"), format!("{WRAPPER_ENV}={}\n", bin.display())] {
             assert_eq!(installed_digest(other.as_bytes(), bin), None);
         }
+    }
+
+    #[test]
+    fn uninstall_refuses_an_unverified_pair() {
+        let dir = temp_dir("unverified");
+        let p = test_paths(&dir);
+        let exe = dir.join("v1");
+        std::fs::write(&exe, b"v1").unwrap();
+        apply(&install_actions(&p, &exe).unwrap()).unwrap();
+        let original = digest(b"v1");
+        let last = if original.ends_with('0') { '1' } else { '0' };
+        let edited = conf_text(&p.bin, &format!("{}{last}", &original[..original.len() - 1]));
+        std::fs::write(&p.conf, &edited).unwrap();
+        let uninstall = || uninstall_actions(&p).and_then(|actions| apply(&actions));
+        assert!(uninstall().is_err(), "uninstall accepted a one-digit digest edit");
+        assert_eq!(std::fs::read_to_string(&p.conf).unwrap(), edited);
+        assert_eq!(std::fs::read(&p.bin).unwrap(), b"v1");
+
+        let conf = conf_text(&p.bin, &original);
+        std::fs::write(&p.conf, &conf).unwrap();
+        std::fs::remove_file(&p.bin).unwrap();
+        assert!(uninstall().is_err(), "uninstall accepted a missing binary");
+        assert_eq!(std::fs::read_to_string(&p.conf).unwrap(), conf);
+        assert!(!p.bin.exists());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

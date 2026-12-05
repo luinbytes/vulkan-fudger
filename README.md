@@ -33,13 +33,13 @@ To uninstall, run the following command and log out and back in.
 
 The binary's `install`, `uninstall`, and `status` commands accept `--dry-run`. Status is always read-only. Install and uninstall refuse any destination that does not resolve inside `$HOME`. Install stops without changes in these cases:
 
-- The environment.d file already exists with other content.
+- The environment.d file already exists with other content. Move it away, then rerun install.
 - `~/.local/bin/vulkan-fudger` exists and is not exactly the binary the environment.d file records, even if it is a copy of the binary being installed. Move it away, then rerun.
 - The binary path is not UTF-8, or contains a control character, backslash, `$` or quote.
 
 Install records the size and hash of the binary in the environment.d file, and creates an absent binary without replacing a file that appears meanwhile. If it cannot write the environment.d file, it removes the binary it just created or puts back the one it replaced, so a rerun works. An install by 0.1.0 is upgraded in place while its binary is unchanged.
 
-Uninstall changes nothing and exits with an error if the environment.d file differs in any byte from what install writes. Otherwise it removes that file first and then the binary, only if the binary still matches its record. If removing the file fails, the binary stays. Uninstall retains the wrapper cache and log.
+Uninstall changes nothing and exits with an error if the environment.d file differs from what install writes, or if the recorded binary is missing or fails the digest check. With a matching pair, uninstall removes the environment.d file first and then the binary. If removing the file fails, the binary stays. Uninstall retains the wrapper cache and log. After uninstall, `FOSSILIZE_REPLAY_WRAPPER` stays set in the current login session until the next login. Fossilize falls back to stock replay in the meantime.
 
 ### Flatpak Steam
 
