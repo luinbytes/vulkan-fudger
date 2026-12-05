@@ -328,8 +328,7 @@ fn decide(original: &OsStr, as_limit: u64, args: &[OsString]) -> Result<Decision
     }
     let mask = if my_apps.is_empty() { MASK_PIPELINES } else { MASK_APPINFO_AND_PIPELINES };
     let done = plan::replayed(&base, &uuid).map_err(|e| format!("replayer cache: {e}"))?;
-    let pending = |v: &[Key]| v.iter().filter(|k| !done.contains(k)).count() as u64;
-    let (p1, p2) = (pending(&tiers.t1), pending(&tiers.t2));
+    let (p1, p2) = plan::pending(&tiers, crowd, &done);
 
     let state = State::lock(&cache, &base, &uuid, crowd_db.id)?;
     let prev = match state.read() {

@@ -361,6 +361,14 @@ pub fn replayed(base: &str, uuid: &str) -> io::Result<HashSet<Key>> {
     Ok(done)
 }
 
+/// Work not yet replayed in tiers 1 and 2. Tier 1 includes the personal pipelines a
+/// whitelist can replay (those in the crowd database), since both whitelists list them.
+pub fn pending(t: &Tiers, crowd: &Summary, done: &HashSet<Key>) -> (u64, u64) {
+    let left = |k: &&Key| !done.contains(*k);
+    let t0 = t.t0.iter().filter(|&&k| crowd.offset(k).is_some());
+    (t0.chain(&t.t1).filter(left).count() as u64, t.t2.iter().filter(left).count() as u64)
+}
+
 /// Escalation state for one replayer cache and driver: the tier last issued, how much work
 /// in tiers <= that tier was pending when it was issued, how many invocations in a row it
 /// made no progress, and how many times in total that tier has been issued.
@@ -453,6 +461,23 @@ mod tests {
         let t = compute_tiers(&[], &[&crowd]);
         assert_eq!(t.t1, vec![(6, 1), (6, 2), (7, 3), (9, 5)]);
         assert!(t.t2.is_empty());
+    }
+
+    #[test]
+    fn pending_includes_replayable_personal_pipelines() {
+        let (me, a) = (100, 200);
+        // (6, 1) is personal and in the crowd database, (6, 9) is personal only.
+        let local = summary(&[me], &[(6, 1), (6, 9)], &[]);
+        let crowd = summary(&[me, a], &[(6, 1), (6, 2), (6, 3)], &[((6, 1), me), ((6, 2), me), ((6, 2), a), ((6, 3), me)]);
+        let t = compute_tiers(&[&local], &[&crowd]);
+        assert_eq!((t.t1.as_slice(), t.t2.as_slice()), (&[(6, 2)][..], &[(6, 3)][..]));
+        // Tier 1 replayed but a personal pipeline is not: still tier 1, not the whole bucket.
+        let done = HashSet::from([(6, 2)]);
+        assert_eq!(pending(&t, &crowd, &done), (1, 1));
+        assert_eq!(choose_tier(1, 1, None, 3).tier, 1);
+        // A pipeline only the local capture has waits for tier 3 and never holds tier 1.
+        let done = HashSet::from([(6, 1), (6, 2)]);
+        assert_eq!(pending(&t, &crowd, &done), (0, 1));
     }
 
     #[test]
