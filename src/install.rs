@@ -64,6 +64,18 @@ fn file_digest(path: &Path) -> Option<String> {
     read_regular(path, 256 << 20).ok().map(|d| digest(&d))
 }
 
+/// Install replaces `dest` only when it is absent, already the binary being installed
+/// (`digest`), or the binary a previous install recorded.
+fn may_replace(dest: &Path, digest: &str, recorded: Option<&str>) -> Result<(), String> {
+    if dest.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Ok(());
+    }
+    match file_digest(dest) {
+        Some(d) if d == digest || Some(d.as_str()) == recorded => Ok(()),
+        _ => Err(format!("{} already exists and is not a binary install recorded; not replacing it. Move it away, then rerun.", dest.display())),
+    }
+}
+
 enum Action {
     Copy(PathBuf, PathBuf),
     Write(PathBuf, String),
@@ -170,6 +182,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
     if cmd == "install" {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let digest = file_digest(&exe).ok_or(format!("cannot read {}", exe.display()))?;
+        let recorded = read_regular(&p.conf, 64 << 10).ok().and_then(|c| installed_digest(&c, &p.bin));
         if flatpak {
             // Never take over a wrapper someone else configured.
             if let Some(v) = flatpak_override_value().filter(|v| Path::new(v) != p.flatpak_bin) {
@@ -177,10 +190,12 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
             }
         }
         if std::fs::canonicalize(&p.bin).ok() != Some(exe.clone()) {
+            may_replace(&p.bin, &digest, recorded.as_deref())?;
             actions.push(Action::Copy(exe.clone(), p.bin.clone()));
         }
         actions.extend(conf_install(&p.conf, &p.bin, &digest)?);
         if flatpak {
+            may_replace(&p.flatpak_bin, &digest, recorded.as_deref())?;
             actions.push(Action::Copy(exe, p.flatpak_bin.clone()));
             actions.push(Action::Run(vec![
                 "flatpak".into(),
@@ -317,6 +332,25 @@ mod tests {
             assert_eq!(kind(conf_install(&conf, bin, "1-a")), "refuse");
             assert_eq!(installed_digest(other.as_bytes(), bin), None);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn binaries_only_replaced_when_ours() {
+        let dir = temp_dir("replace");
+        let bin = dir.join("vulkan-fudger");
+        let (new, old) = (digest(b"new"), digest(b"old"));
+        assert!(may_replace(&bin, &new, None).is_ok(), "absent");
+        std::fs::write(&bin, b"new").unwrap();
+        assert!(may_replace(&bin, &new, None).is_ok(), "already the new binary");
+        std::fs::write(&bin, b"old").unwrap();
+        assert!(may_replace(&bin, &new, Some(&old)).is_ok(), "upgrade of the recorded binary");
+        assert!(may_replace(&bin, &new, None).is_err(), "unrecorded file");
+        std::fs::write(&bin, b"user's own").unwrap();
+        assert!(may_replace(&bin, &new, Some(&old)).is_err(), "replaced after install");
+        std::fs::remove_file(&bin).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), &bin).unwrap();
+        assert!(may_replace(&bin, &new, None).is_err(), "dangling symlink");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
