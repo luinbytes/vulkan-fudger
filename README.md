@@ -31,7 +31,15 @@ To uninstall, run the following command and log out and back in.
 "$HOME/.local/bin/vulkan-fudger" uninstall
 ```
 
-The binary's `install`, `uninstall`, and `status` commands accept `--dry-run`. Status is always read-only. Install and uninstall refuse any destination that does not resolve inside `$HOME`. Install stops without changes if the environment.d file already exists with other content, if a binary destination holds a file that is neither the binary being installed nor the one install recorded, or if Flatpak Steam's override file cannot be read or already sets a `FOSSILIZE_REPLAY_WRAPPER` that points elsewhere. Install records the installed binary's size and hash in the environment.d file. Uninstall removes a binary only if it still matches that record, and otherwise leaves it and says so. It removes the environment.d file only if it still holds exactly what install wrote. From Flatpak Steam's override file it removes only the `FOSSILIZE_REPLAY_WRAPPER` entry, and only while that entry still points at the installed copy. Uninstall cleans up the Flatpak copy and entry even after Flatpak Steam itself was removed, and retains the wrapper cache and log.
+The binary's `install`, `uninstall`, and `status` commands accept `--dry-run`. Status is always read-only. Install and uninstall refuse any destination that does not resolve inside `$HOME`. Install stops without changes in these cases:
+
+- The environment.d file already exists with other content.
+- A binary destination holds a file install did not record there, even an identical binary.
+- `FLATPAK_USER_DIR` or `XDG_DATA_HOME` is a relative path.
+- A path install would write into a configuration file is not UTF-8, or contains a control character, backslash, `$` or quote.
+- Flatpak Steam's override file cannot be read, sets `FOSSILIZE_REPLAY_WRAPPER` to anything but the installed copy, or lists it in `unset-environment`.
+
+Install records the size and hash of the native binary and of the Flatpak copy separately in the environment.d file, and creates an absent destination without replacing a file that appears meanwhile. Records written by 0.1.0 cover only the native binary: install then refuses the existing Flatpak copy and uninstall leaves it, so move it away yourself. Uninstall removes a binary only if it still matches its record, and otherwise leaves it and says so. It removes the environment.d file only if it still holds exactly what install wrote. From Flatpak Steam's override file it first removes every line that sets `FOSSILIZE_REPLAY_WRAPPER` to exactly the installed copy, keeping the rest of the file and its mode unchanged, and changes nothing if the file changed meanwhile. If it cannot read that file, uninstall stops without changes. While the file sets `FOSSILIZE_REPLAY_WRAPPER` to anything else, uninstall leaves the Flatpak copy. Uninstall cleans up the Flatpak copy and entry even after Flatpak Steam itself was removed, and retains the wrapper cache and log.
 
 Set `VULKAN_FUDGER_DISABLE=1` in Steam's environment to use stock replay. Set `VULKAN_FUDGER_MAX_TIER=1`, `2`, or `3` there to cap escalation. The default is `3`. With a cap of `1` or `2`, the wrapper keeps requesting that capped tier after it runs out of tracked work.
 
