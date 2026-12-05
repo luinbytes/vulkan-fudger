@@ -60,22 +60,23 @@ fn file_digest(path: &Path) -> Option<String> {
 }
 
 /// How install places the binary at `dest`: `None` when it already holds the binary being
-/// installed, `Some(false)` to create it, `Some(true)` to replace it. An existing destination
-/// is kept or replaced only while it holds exactly the binary `recorded`.
-fn placement(dest: &Path, digest: &str, recorded: Option<&str>) -> Result<Option<bool>, String> {
+/// installed, otherwise `Some` of the content it replaces (`None` to create it). An existing
+/// destination is kept or replaced only while it holds exactly the binary `recorded`.
+fn placement(dest: &Path, new: &str, recorded: Option<&str>) -> Result<Option<Option<Vec<u8>>>, String> {
     if dest.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        return Ok(Some(false));
+        return Ok(Some(None));
     }
-    match recorded {
-        Some(r) if file_digest(dest).as_deref() == Some(r) => Ok((r != digest).then_some(true)),
+    match (recorded, read_regular(dest, 256 << 20)) {
+        (Some(r), Ok(old)) if digest(&old) == r => Ok((r != new).then_some(Some(old))),
         _ => Err(format!("{} already exists and is not a binary install recorded; not replacing it. Move it away, then rerun.", dest.display())),
     }
 }
 
-/// `Copy` and `Write` replace the destination when the flag is set, and otherwise create it,
-/// failing if it appeared since it was checked.
+/// `Copy` replaces the destination's content it holds, if any, and `Write` replaces the
+/// destination when the flag is set; otherwise both create it, failing if it appeared since
+/// it was checked.
 enum Action {
-    Copy(PathBuf, PathBuf, bool),
+    Copy(PathBuf, PathBuf, Option<Vec<u8>>),
     Write(PathBuf, String, bool),
     Remove(PathBuf),
 }
@@ -99,7 +100,7 @@ impl Action {
                     std::io::Write::write_all(f, &data)?;
                     f.set_permissions(std::fs::Permissions::from_mode(0o755))
                 };
-                if *replace { write_atomic(to, fill) } else { create_new(to, fill) }
+                if replace.is_some() { write_atomic(to, fill) } else { create_new(to, fill) }
             }
             Action::Write(p, c, replace) => {
                 mkparent(p)?;
@@ -109,6 +110,25 @@ impl Action {
             Action::Remove(p) => std::fs::remove_file(p),
         };
         res.map_err(|e| format!("{}: {e}", self.describe()))
+    }
+
+    /// Puts back what a `Copy` replaced, or removes what it created, while the destination
+    /// still holds the copied binary.
+    fn undo(&self) {
+        let Action::Copy(from, to, old) = self else { return };
+        if file_digest(to).is_none() || file_digest(to) != file_digest(from) {
+            return;
+        }
+        let res = match old {
+            None => std::fs::remove_file(to),
+            Some(old) => write_atomic(to, |f| {
+                std::io::Write::write_all(f, old)?;
+                f.set_permissions(std::fs::Permissions::from_mode(0o755))
+            }),
+        };
+        if let Err(e) = res {
+            println!("could not undo {}: {e}", self.describe());
+        }
     }
 }
 
@@ -218,6 +238,19 @@ fn uninstall_actions(p: &Paths) -> Vec<Action> {
     actions
 }
 
+/// Prints `actions` and, unless `dry_run`, applies them in order. A failure undoes the binary
+/// copy before it, so a record that could not be written leaves no unrecorded binary.
+fn execute(actions: &[Action], dry_run: bool) -> Result<(), String> {
+    for (i, a) in actions.iter().enumerate() {
+        println!("{}{}", if dry_run { "[dry-run] would " } else { "" }, a.describe());
+        if let Err(e) = if dry_run { Ok(()) } else { a.apply() } {
+            actions[..i].iter().rev().for_each(Action::undo);
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
     let dry_run = match args {
         [] => false,
@@ -237,12 +270,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
     if actions.is_empty() {
         println!("nothing to {cmd}");
     }
-    for a in &actions {
-        println!("{}{}", if dry_run { "[dry-run] would " } else { "" }, a.describe());
-        if !dry_run {
-            a.apply()?;
-        }
-    }
+    execute(&actions, dry_run)?;
     if !actions.is_empty() {
         println!("Log out and back in (or restart Steam from a shell where {WRAPPER_ENV} is set/unset) for this to take effect.");
     }
@@ -325,13 +353,13 @@ mod tests {
         let dir = temp_dir("replace");
         let bin = dir.join("vulkan-fudger");
         let (new, old) = (digest(b"new"), digest(b"old"));
-        assert_eq!(placement(&bin, &new, None), Ok(Some(false)), "absent: created");
+        assert_eq!(placement(&bin, &new, None), Ok(Some(None)), "absent: created");
         std::fs::write(&bin, b"new").unwrap();
         assert!(placement(&bin, &new, None).is_err(), "the same binary, but not recorded");
         assert!(placement(&bin, &new, Some(&old)).is_err(), "the new binary, put there by someone else");
         assert_eq!(placement(&bin, &new, Some(&new)), Ok(None), "already installed");
         std::fs::write(&bin, b"old").unwrap();
-        assert_eq!(placement(&bin, &new, Some(&old)), Ok(Some(true)), "upgrade of the recorded binary");
+        assert_eq!(placement(&bin, &new, Some(&old)), Ok(Some(Some(b"old".to_vec()))), "upgrade of the recorded binary");
         assert!(placement(&bin, &new, None).is_err(), "unrecorded file");
         std::fs::write(&bin, b"user's own").unwrap();
         assert!(placement(&bin, &new, Some(&old)).is_err(), "replaced after install");
@@ -340,7 +368,7 @@ mod tests {
         assert!(placement(&bin, &new, None).is_err(), "dangling symlink");
         // A file that appears after the check survives a create.
         std::fs::remove_file(&bin).unwrap();
-        let create = Action::Copy(dir.join("src"), bin.clone(), false);
+        let create = Action::Copy(dir.join("src"), bin.clone(), None);
         std::fs::write(dir.join("src"), b"new").unwrap();
         std::fs::write(&bin, b"user's own").unwrap();
         assert!(create.apply().is_err());
@@ -368,6 +396,32 @@ mod tests {
         std::fs::remove_file(&p.bin).unwrap();
         std::fs::write(&p.conf, format!("{WRAPPER_ENV}={}\n", p.bin.display())).unwrap();
         assert!(install_actions(&p, &v1).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_record_rolls_back_the_binary() {
+        let dir = temp_dir("rollback");
+        let p = test_paths(&dir);
+        let (v1, v2) = (dir.join("v1"), dir.join("v2"));
+        std::fs::write(&v1, b"v1").unwrap();
+        std::fs::write(&v2, b"v2").unwrap();
+        let envd = p.conf.parent().unwrap();
+        std::fs::create_dir_all(envd).unwrap();
+        let writable = |w| std::fs::set_permissions(envd, std::fs::Permissions::from_mode(if w { 0o755 } else { 0o555 })).unwrap();
+        // The record cannot be written: the created binary goes again and a retry works.
+        writable(false);
+        assert!(execute(&install_actions(&p, &v1).unwrap(), false).is_err());
+        assert!(!p.bin.exists());
+        writable(true);
+        execute(&install_actions(&p, &v1).unwrap(), false).unwrap();
+        // The same on upgrade: the replaced binary comes back.
+        writable(false);
+        assert!(execute(&install_actions(&p, &v2).unwrap(), false).is_err());
+        assert_eq!(std::fs::read(&p.bin).unwrap(), b"v1");
+        writable(true);
+        execute(&install_actions(&p, &v2).unwrap(), false).unwrap();
+        assert_eq!(std::fs::read(&p.bin).unwrap(), b"v2");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
