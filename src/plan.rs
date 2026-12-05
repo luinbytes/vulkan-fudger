@@ -371,13 +371,15 @@ pub fn pending(t: &Tiers, crowd: &Summary, done: &HashSet<Key>) -> (u64, u64) {
 
 /// Escalation state for one replayer cache and driver: the tier last issued, how much work
 /// in tiers <= that tier was pending when it was issued, how many invocations in a row it
-/// made no progress, and how many times in total that tier has been issued.
+/// made no progress, how many times in total that tier has been issued, and how many
+/// pipelines the replayer cache held then.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Issued {
     pub tier: u8,
     pub pending: u64,
     pub strikes: u8,
     pub count: u32,
+    pub replayed: u64,
 }
 
 /// Consecutive no-progress invocations before escalating. Steam often kills a replay as
@@ -391,8 +393,10 @@ pub const ISSUE_CAP: u32 = 8;
 /// tier. Escalates when at most 1% of the issued tier is left (pipelines that fail or are
 /// skipped are never recorded as replayed, so a finished tier keeps a few leftovers), after
 /// `STRIKES` invocations without progress, or after `ISSUE_CAP` issues of the same tier, so
-/// nothing can pin us below `max`.
-pub fn choose_tier(p1: u64, p2: u64, prev: Option<Issued>, max: u8) -> Issued {
+/// nothing can pin us below `max`. A replayer cache holding fewer pipelines (`replayed`)
+/// than when the last tier was issued has been cleared, so the choice starts afresh.
+pub fn choose_tier(p1: u64, p2: u64, replayed: u64, prev: Option<Issued>, max: u8) -> Issued {
+    let prev = prev.filter(|s| replayed >= s.replayed);
     let upto = |k: u8| if k <= 1 { p1 } else { p1 + p2 };
     let lowest = if p1 > 0 { 1 } else if p2 > 0 { 2 } else { 3 };
     let (mut tier, mut strikes) = match prev {
@@ -416,7 +420,7 @@ pub fn choose_tier(p1: u64, p2: u64, prev: Option<Issued>, max: u8) -> Issued {
         (tier, strikes, count) = (tier + 1, 0, 1);
     }
     let tier = tier.min(max);
-    Issued { tier, pending: upto(tier), strikes, count }
+    Issued { tier, pending: upto(tier), strikes, count, replayed }
 }
 
 #[cfg(test)]
@@ -474,7 +478,7 @@ mod tests {
         // Tier 1 replayed but a personal pipeline is not: still tier 1, not the whole bucket.
         let done = HashSet::from([(6, 2)]);
         assert_eq!(pending(&t, &crowd, &done), (1, 1));
-        assert_eq!(choose_tier(1, 1, None, 3).tier, 1);
+        assert_eq!(choose_tier(1, 1, 0, None, 3).tier, 1);
         // A pipeline only the local capture has waits for tier 3 and never holds tier 1.
         let done = HashSet::from([(6, 1), (6, 2)]);
         assert_eq!(pending(&t, &crowd, &done), (0, 1));
@@ -482,30 +486,34 @@ mod tests {
 
     #[test]
     fn escalation() {
-        let i = |tier, pending, strikes| Some(Issued { tier, pending, strikes, count: 1 });
+        let i = |tier, pending, strikes| Some(Issued { tier, pending, strikes, count: 1, replayed: 0 });
         // Fresh: lowest tier with work.
-        assert_eq!(choose_tier(10, 5, None, 3), Issued { tier: 1, pending: 10, strikes: 0, count: 1 });
-        assert_eq!(choose_tier(0, 5, None, 3).tier, 2);
-        assert_eq!(choose_tier(0, 0, None, 3).tier, 3);
+        assert_eq!(choose_tier(10, 5, 0, None, 3), Issued { tier: 1, pending: 10, strikes: 0, count: 1, replayed: 0 });
+        assert_eq!(choose_tier(0, 5, 0, None, 3).tier, 2);
+        assert_eq!(choose_tier(0, 0, 0, None, 3).tier, 3);
         // Progress on the issued tier: stay.
-        assert_eq!(choose_tier(4, 5, i(1, 10, 2), 3), Issued { tier: 1, pending: 4, strikes: 0, count: 2 });
+        assert_eq!(choose_tier(4, 5, 0, i(1, 10, 2), 3), Issued { tier: 1, pending: 4, strikes: 0, count: 2, replayed: 0 });
         // No progress (interrupted run, or pipelines that never get recorded): strike, then escalate.
-        assert_eq!(choose_tier(4, 5, i(1, 4, 0), 3), Issued { tier: 1, pending: 4, strikes: 1, count: 2 });
-        assert_eq!(choose_tier(4, 5, i(1, 4, 1), 3).strikes, 2);
-        assert_eq!(choose_tier(4, 5, i(1, 4, 2), 3), Issued { tier: 2, pending: 9, strikes: 0, count: 1 });
-        assert_eq!(choose_tier(4, 5, i(2, 9, 2), 3).tier, 3);
+        assert_eq!(choose_tier(4, 5, 0, i(1, 4, 0), 3), Issued { tier: 1, pending: 4, strikes: 1, count: 2, replayed: 0 });
+        assert_eq!(choose_tier(4, 5, 0, i(1, 4, 1), 3).strikes, 2);
+        assert_eq!(choose_tier(4, 5, 0, i(1, 4, 2), 3), Issued { tier: 2, pending: 9, strikes: 0, count: 1, replayed: 0 });
+        assert_eq!(choose_tier(4, 5, 0, i(2, 9, 2), 3).tier, 3);
         // Essentially finished (<= 1% left, e.g. skipped pipelines): escalate at once.
-        assert_eq!(choose_tier(20, 5, i(1, 6884, 0), 3).tier, 2);
-        assert_eq!(choose_tier(69, 5, i(1, 6884, 0), 3).tier, 1);
+        assert_eq!(choose_tier(20, 5, 0, i(1, 6884, 0), 3).tier, 2);
+        assert_eq!(choose_tier(69, 5, 0, i(1, 6884, 0), 3).tier, 1);
         // Never drop below an escalated tier while a lower tier is stuck.
-        assert_eq!(choose_tier(4, 1, i(2, 9, 0), 3).tier, 2);
+        assert_eq!(choose_tier(4, 1, 0, i(2, 9, 0), 3).tier, 2);
         // Lower tiers finished: move up even without state.
-        assert_eq!(choose_tier(0, 5, i(1, 10, 0), 3).tier, 2);
+        assert_eq!(choose_tier(0, 5, 0, i(1, 10, 0), 3).tier, 2);
         // Passthrough is sticky.
-        assert_eq!(choose_tier(3, 0, i(3, 3, 0), 3).tier, 3);
+        assert_eq!(choose_tier(3, 0, 0, i(3, 3, 0), 3).tier, 3);
         // Capped: everything done still issues the tier-2 whitelist.
-        assert_eq!(choose_tier(0, 0, i(2, 9, 0), 2).tier, 2);
-        assert_eq!(choose_tier(0, 0, None, 2).tier, 2);
+        assert_eq!(choose_tier(0, 0, 0, i(2, 9, 0), 2).tier, 2);
+        assert_eq!(choose_tier(0, 0, 0, None, 2).tier, 2);
+        // A replayer cache that shrank was cleared: start again at the lowest tier with work.
+        let done = Some(Issued { tier: 3, pending: 0, strikes: 0, count: 1, replayed: 5000 });
+        assert_eq!(choose_tier(10, 5, 5000, done, 3).tier, 3);
+        assert_eq!(choose_tier(10, 5, 0, done, 3), Issued { tier: 1, pending: 10, strikes: 0, count: 1, replayed: 0 });
     }
 
     #[test]
@@ -516,13 +524,13 @@ mod tests {
         let mut tiers = vec![];
         for n in 0..12 {
             let p1 = if n % 2 == 0 { 20 } else { 10 };
-            let s = choose_tier(p1, 5, prev, 3);
+            let s = choose_tier(p1, 5, 0, prev, 3);
             tiers.push(s.tier);
             prev = Some(s);
         }
         assert_eq!(tiers, [1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2]);
         // At the cap tier it stays.
-        let s = choose_tier(20, 5, Some(Issued { tier: 1, pending: 10, strikes: 0, count: ISSUE_CAP }), 1);
+        let s = choose_tier(20, 5, 0, Some(Issued { tier: 1, pending: 10, strikes: 0, count: ISSUE_CAP, replayed: 0 }), 1);
         assert_eq!(s.tier, 1);
     }
 

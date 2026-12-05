@@ -44,7 +44,7 @@ Fossilize invokes the wrapper through its own `FOSSILIZE_REPLAY_WRAPPER` hook. T
 - **T2** adds the rest of the local bucket. Without a known bucket, T1 uses all popular pipelines and T2 adds none.
 - **T3** restores the original input and arguments, allowing stock replay of all remaining work.
 
-Whitelists are cumulative and use the crowd database alone. Pipelines found only in the local capture wait for T3. Personal pipelines that are in the crowd database count as T1 work. On later invocations, the wrapper advances when at most 1% of the previously pending work for the issued tier remains, after three consecutive invocations show no progress, or after the same tier has been issued eight times. Replays that Steam interrupts count toward those eight. A new crowd database starts again at T1.
+Whitelists are cumulative and use the crowd database alone. Pipelines found only in the local capture wait for T3. Personal pipelines that are in the crowd database count as T1 work. On later invocations, the wrapper advances when at most 1% of the previously pending work for the issued tier remains, after three consecutive invocations show no progress, or after the same tier has been issued eight times. Replays that Steam interrupts count toward those eight. A new crowd database starts again at T1, and so does a replayer cache that holds fewer pipelines than at the previous invocation, because it was cleared.
 
 ## Results
 

@@ -340,7 +340,7 @@ fn decide(original: &OsStr, as_limit: u64, args: &[OsString]) -> Result<Decision
             ));
         }
     };
-    let issued = plan::choose_tier(p1, p2, prev, max);
+    let issued = plan::choose_tier(p1, p2, done.len() as u64, prev, max);
     let mut line = format!(
         "tier={} strikes={} issued={} t0={} t1={} t2={} pending1={p1} pending2={p2} replayed={} total={} apps={} uuid={uuid} cache={base}",
         issued.tier,
@@ -430,12 +430,18 @@ impl State {
         let lines: Vec<&str> = text.strip_prefix(&self.head).ok_or(())?.split_terminator('\n').collect();
         let [db, nums] = lines[..] else { return Err(()) };
         let f: Vec<&str> = nums.split(' ').collect();
-        let [t, p, s, c] = f[..] else { return Err(()) };
+        // Records written before the replayed count was kept have four numbers.
+        let (t, p, s, c, r) = match f[..] {
+            [t, p, s, c] => (t, p, s, c, "0"),
+            [t, p, s, c, r] => (t, p, s, c, r),
+            _ => return Err(()),
+        };
         let issued = Issued {
             tier: t.parse().map_err(drop)?,
             pending: p.parse().map_err(drop)?,
             strikes: s.parse().map_err(drop)?,
             count: c.parse().map_err(drop)?,
+            replayed: r.parse().map_err(drop)?,
         };
         if !(1..=3).contains(&issued.tier) {
             return Err(());
@@ -444,7 +450,9 @@ impl State {
     }
 
     fn write(&self, i: Issued) -> Result<(), String> {
-        write_atomic(&self.path, |f| write!(f, "{}{}\n{} {} {} {}\n", self.head, self.db, i.tier, i.pending, i.strikes, i.count))
+        write_atomic(&self.path, |f| {
+            write!(f, "{}{}\n{} {} {} {} {}\n", self.head, self.db, i.tier, i.pending, i.strikes, i.count, i.replayed)
+        })
             .map_err(|e| format!("{}: {e}", self.path.display()))
     }
 
@@ -599,10 +607,14 @@ mod tests {
 
     /// One planner invocation's state step, as `decide` does it.
     fn step(cache: &Path, base: &str, uuid: &str, db: u64) -> Option<u8> {
+        step_with(cache, base, uuid, db, (10, 5), 0)
+    }
+
+    fn step_with(cache: &Path, base: &str, uuid: &str, db: u64, (p1, p2): (u64, u64), replayed: u64) -> Option<u8> {
         let state = State::lock(cache, base, uuid, [db, 0, 0, 0]).unwrap();
         match state.read() {
             Ok(prev) => {
-                let issued = plan::choose_tier(10, 5, prev, 3);
+                let issued = plan::choose_tier(p1, p2, replayed, prev, 3);
                 state.write(issued).unwrap();
                 Some(issued.tier)
             }
@@ -641,6 +653,19 @@ mod tests {
         std::fs::write(&path, "garbage").unwrap();
         assert_eq!(step(&cache, "/rc/replay_cache", "aaaa", 2), None);
         assert_eq!(step(&cache, "/rc/replay_cache", "aaaa", 2), Some(1));
+
+        // Everything replayed, so stock replay; then the replayer cache is cleared (same
+        // UUID and database): the replayed count read back from the state starts it afresh.
+        assert_eq!(step_with(&cache, "/rc/c", "aaaa", 1, (0, 0), 900), Some(3));
+        assert_eq!(step_with(&cache, "/rc/c", "aaaa", 1, (0, 0), 900), Some(3));
+        assert_eq!(step_with(&cache, "/rc/c", "aaaa", 1, (600, 300), 0), Some(1));
+        // A record from before the count was kept still reads.
+        let path = cache.join(format!("state-{:016x}", plan::fnv(b"/rc/c\0aaaa")));
+        let old = std::fs::read_to_string(&path).unwrap().replace(" 1 0\n", " 1\n");
+        std::fs::write(&path, old).unwrap();
+        let state = State::lock(&cache, "/rc/c", "aaaa", [1, 0, 0, 0]).unwrap();
+        assert_eq!(state.read().unwrap().unwrap().replayed, 0);
+        drop(state);
         std::fs::remove_dir_all(cache).unwrap();
     }
 
