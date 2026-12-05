@@ -25,15 +25,9 @@ absolute_or() {
     esac
 }
 config_home=$(absolute_or "${XDG_CONFIG_HOME:-}" "$HOME/.config")
-flatpak_user=$(absolute_or "${FLATPAK_USER_DIR:-}" "$(absolute_or "${XDG_DATA_HOME:-}" "$HOME/.local/share")/flatpak")
 
 require_under_home "$HOME/.local/bin"
 require_under_home "$config_home/environment.d"
-# Same Flatpak Steam detection as `vulkan-fudger install`, which checks all of this again.
-if [ -d /var/lib/flatpak/app/com.valvesoftware.Steam ] || [ -d "$flatpak_user/app/com.valvesoftware.Steam" ]; then
-    require_under_home "$HOME/.var/app/com.valvesoftware.Steam/.local/bin"
-    require_under_home "$flatpak_user/overrides"
-fi
 
 if [ -n "${VULKAN_FUDGER_BINARY:-}" ]; then
     case "$VULKAN_FUDGER_BINARY" in
