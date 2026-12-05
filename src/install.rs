@@ -60,16 +60,14 @@ fn file_digest(path: &Path) -> Option<String> {
 }
 
 /// How install places the binary at `dest`: `None` when it already holds the binary being
-/// installed, `Some(false)` to create it, `Some(true)` to replace it. Only a destination
-/// install `recorded` is replaced, and only while it holds the recorded binary or the one
-/// being installed (a run that stopped before updating the record).
+/// installed, `Some(false)` to create it, `Some(true)` to replace it. An existing destination
+/// is kept or replaced only while it holds exactly the binary `recorded`.
 fn placement(dest: &Path, digest: &str, recorded: Option<&str>) -> Result<Option<bool>, String> {
     if dest.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
         return Ok(Some(false));
     }
-    match (recorded, file_digest(dest)) {
-        (Some(_), Some(d)) if d == digest => Ok(None),
-        (Some(r), Some(d)) if d == r => Ok(Some(true)),
+    match recorded {
+        Some(r) if file_digest(dest).as_deref() == Some(r) => Ok((r != digest).then_some(true)),
         _ => Err(format!("{} already exists and is not a binary install recorded; not replacing it. Move it away, then rerun.", dest.display())),
     }
 }
@@ -330,6 +328,8 @@ mod tests {
         assert_eq!(placement(&bin, &new, None), Ok(Some(false)), "absent: created");
         std::fs::write(&bin, b"new").unwrap();
         assert!(placement(&bin, &new, None).is_err(), "the same binary, but not recorded");
+        assert!(placement(&bin, &new, Some(&old)).is_err(), "the new binary, put there by someone else");
+        assert_eq!(placement(&bin, &new, Some(&new)), Ok(None), "already installed");
         std::fs::write(&bin, b"old").unwrap();
         assert_eq!(placement(&bin, &new, Some(&old)), Ok(Some(true)), "upgrade of the recorded binary");
         assert!(placement(&bin, &new, None).is_err(), "unrecorded file");
