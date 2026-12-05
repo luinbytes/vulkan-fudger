@@ -215,24 +215,25 @@ fn install_actions(p: &Paths, exe: &Path) -> Result<Vec<Action>, String> {
     Ok(actions)
 }
 
-/// Uninstall's steps: the binary only if it is the one install recorded, byte for byte, and
-/// the environment.d file only if it holds exactly what install wrote.
+/// Uninstall's steps: the environment.d file only if it holds exactly what install wrote,
+/// and only after it the binary, if it is the one install recorded, byte for byte, so no hook
+/// outlives its binary.
 fn uninstall_actions(p: &Paths) -> Vec<Action> {
     let mut actions = vec![];
     let conf = read_regular(&p.conf, 64 << 10);
     let recorded = conf.as_ref().ok().and_then(|c| installed_digest(c, &p.bin));
-    if p.bin.exists() {
-        if recorded.is_some() && file_digest(&p.bin) == recorded {
-            actions.push(Action::Remove(p.bin.clone()));
-        } else {
-            println!("leaving {}: it is not the binary install recorded; remove it yourself", p.bin.display());
-        }
-    }
     match (&recorded, &conf) {
         (Some(_), _) => actions.push(Action::Remove(p.conf.clone())),
         (None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
         (None, _) => {
             println!("leaving {}: it is not what install writes; remove {WRAPPER_ENV} from it yourself", p.conf.display())
+        }
+    }
+    if p.bin.exists() {
+        if recorded.is_some() && file_digest(&p.bin) == recorded {
+            actions.push(Action::Remove(p.bin.clone()));
+        } else {
+            println!("leaving {}: it is not the binary install recorded; remove it yourself", p.bin.display());
         }
     }
     actions
@@ -422,6 +423,23 @@ mod tests {
         writable(true);
         execute(&install_actions(&p, &v2).unwrap(), false).unwrap();
         assert_eq!(std::fs::read(&p.bin).unwrap(), b"v2");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn uninstall_removes_the_hook_before_the_binary() {
+        let dir = temp_dir("unhook");
+        let p = test_paths(&dir);
+        let v1 = dir.join("v1");
+        std::fs::write(&v1, b"v1").unwrap();
+        execute(&install_actions(&p, &v1).unwrap(), false).unwrap();
+        let envd = p.conf.parent().unwrap();
+        std::fs::set_permissions(envd, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(execute(&uninstall_actions(&p), false).is_err());
+        std::fs::set_permissions(envd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(p.conf.exists() && p.bin.exists(), "the hook still has its binary");
+        execute(&uninstall_actions(&p), false).unwrap();
+        assert!(!p.conf.exists() && !p.bin.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
