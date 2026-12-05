@@ -1,6 +1,7 @@
 //! install / uninstall / status of the FOSSILIZE_REPLAY_WRAPPER hook.
 
 use crate::{WRAPPER_ENV, open_regular, read_regular, write_atomic};
+use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -21,8 +22,19 @@ struct Paths {
 }
 
 fn paths() -> Result<Paths, String> {
-    let abs = |var| std::env::var_os(var).map(PathBuf::from).filter(|p| p.is_absolute());
+    paths_from(&|var| std::env::var_os(var))
+}
+
+fn paths_from(env: &dyn Fn(&str) -> Option<OsString>) -> Result<Paths, String> {
+    let abs = |var| env(var).map(PathBuf::from).filter(|p| p.is_absolute());
     let home = abs("HOME").ok_or("HOME is not an absolute path")?;
+    // Flatpak takes these relative to its working directory, so its override file would not
+    // be the one checked here.
+    for var in ["FLATPAK_USER_DIR", "XDG_DATA_HOME"] {
+        if env(var).is_some_and(|v| !v.is_empty() && !Path::new(&v).is_absolute()) {
+            return Err(format!("{var} is not an absolute path; set it to one or unset it, then rerun."));
+        }
+    }
     let config = abs("XDG_CONFIG_HOME").unwrap_or(home.join(".config"));
     let data = abs("XDG_DATA_HOME").unwrap_or(home.join(".local/share"));
     let app = home.join(".var/app").join(FLATPAK_STEAM);
@@ -36,6 +48,28 @@ fn paths() -> Result<Paths, String> {
         flatpak_override: flatpak_user.join("overrides").join(FLATPAK_STEAM),
         flatpak_user,
     })
+}
+
+/// Refuses unless every file install or uninstall writes resolves inside HOME.
+fn check_destinations(p: &Paths, flatpak: bool) -> Result<(), String> {
+    let mut targets = vec![&p.bin, &p.conf];
+    if flatpak {
+        targets.extend([&p.flatpak_bin, &p.flatpak_override]);
+    }
+    targets.into_iter().try_for_each(|t| inside_home(&p.home, t))
+}
+
+/// `flatpak override` for our entry, told to use the per-user directory checked here.
+fn override_command(p: &Paths) -> Vec<String> {
+    vec![
+        "env".into(),
+        format!("FLATPAK_USER_DIR={}", p.flatpak_user.display()),
+        "flatpak".into(),
+        "override".into(),
+        "--user".into(),
+        format!("--env={WRAPPER_ENV}={}", p.flatpak_bin.display()),
+        FLATPAK_STEAM.into(),
+    ]
 }
 
 /// Refuses `path` unless it resolves, through any symlinks that exist so far, inside `home`.
@@ -217,13 +251,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
     // Uninstall also cleans up after Flatpak Steam itself was removed.
     let flatpak = flatpak
         || (cmd == "uninstall" && [&p.flatpak_bin, &p.flatpak_override].iter().any(|f| f.symlink_metadata().is_ok()));
-    let mut targets = vec![&p.bin, &p.conf];
-    if flatpak {
-        targets.extend([&p.flatpak_bin, &p.flatpak_user]);
-    }
-    for t in targets {
-        inside_home(&p.home, t)?;
-    }
+    check_destinations(&p, flatpak)?;
     let mut actions = vec![];
     if cmd == "install" {
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -243,13 +271,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
         if flatpak {
             may_replace(&p.flatpak_bin, &digest, recorded.as_deref())?;
             actions.push(Action::Copy(exe, p.flatpak_bin.clone()));
-            actions.push(Action::Run(vec![
-                "flatpak".into(),
-                "override".into(),
-                "--user".into(),
-                format!("--env={WRAPPER_ENV}={}", p.flatpak_bin.display()),
-                FLATPAK_STEAM.into(),
-            ]));
+            actions.push(Action::Run(override_command(&p)));
         }
     } else {
         let conf = read_regular(&p.conf, 64 << 10);
@@ -356,6 +378,19 @@ mod tests {
         dir
     }
 
+    /// Paths for HOME = `dir`/home and a per-user Flatpak directory inside it.
+    fn test_paths(dir: &Path) -> Paths {
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let fp = home.join("fp");
+        paths_from(&|v| match v {
+            "HOME" => Some(home.clone().into()),
+            "FLATPAK_USER_DIR" => Some(fp.clone().into()),
+            _ => None,
+        })
+        .unwrap()
+    }
+
     #[test]
     fn conf_only_touched_when_ours() {
         let dir = temp_dir("conf");
@@ -402,16 +437,7 @@ mod tests {
     #[test]
     fn flatpak_override_only_our_entry() {
         let dir = temp_dir("override");
-        let user = dir.join("fp");
-        let p = Paths {
-            home: dir.clone(),
-            bin: dir.join("bin"),
-            conf: dir.join("conf"),
-            flatpak_bin: dir.join("app/vulkan-fudger"),
-            flatpak_log: dir.join("log"),
-            flatpak_override: user.join("overrides").join(FLATPAK_STEAM),
-            flatpak_user: user,
-        };
+        let p = test_paths(&dir);
         std::fs::create_dir_all(p.flatpak_override.parent().unwrap()).unwrap();
         let ours = format!("{WRAPPER_ENV}={}", p.flatpak_bin.display());
         let set = |text: &str| std::fs::write(&p.flatpak_override, text).unwrap();
@@ -438,6 +464,35 @@ mod tests {
         std::os::unix::fs::symlink(dir.join("elsewhere"), &p.flatpak_override).unwrap();
         assert!(flatpak_override_value(&p).is_err());
         assert!(override_removal(&p).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn flatpak_user_dir_is_the_one_flatpak_uses() {
+        let dir = temp_dir("fpdir");
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let with = |vars: &[(&str, &str)]| {
+            let vars: Vec<(String, OsString)> =
+                [("HOME", home.to_str().unwrap())].iter().chain(vars).map(|(k, v)| (k.to_string(), v.into())).collect();
+            paths_from(&|k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+        };
+        // Flatpak would resolve these against its working directory: refuse.
+        assert!(with(&[("FLATPAK_USER_DIR", "rel")]).is_err());
+        assert!(with(&[("XDG_DATA_HOME", "rel")]).is_err());
+        // Empty means unset, as for Flatpak.
+        assert_eq!(with(&[("FLATPAK_USER_DIR", "")]).unwrap().flatpak_user, home.join(".local/share/flatpak"));
+        let p = with(&[("FLATPAK_USER_DIR", "/fp")]).unwrap();
+        assert_eq!(p.flatpak_override, Path::new("/fp/overrides").join(FLATPAK_STEAM));
+        // flatpak itself is told the same absolute directory.
+        assert_eq!(override_command(&p)[..3], ["env", "FLATPAK_USER_DIR=/fp", "flatpak"]);
+
+        // An `overrides` symlink out of HOME is refused, even though the Flatpak directory is inside.
+        let p = test_paths(&dir);
+        std::fs::create_dir_all(&p.flatpak_user).unwrap();
+        std::os::unix::fs::symlink(&dir, p.flatpak_user.join("overrides")).unwrap();
+        assert!(check_destinations(&p, false).is_ok());
+        assert!(check_destinations(&p, true).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
