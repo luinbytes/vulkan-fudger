@@ -34,12 +34,24 @@ To uninstall, run the following command and log out and back in.
 The binary's `install`, `uninstall`, and `status` commands accept `--dry-run`. Status is always read-only. Install and uninstall refuse any destination that does not resolve inside `$HOME`. Install stops without changes in these cases:
 
 - The environment.d file already exists with other content.
-- A binary destination holds a file install did not record there, even an identical binary.
-- `FLATPAK_USER_DIR` or `XDG_DATA_HOME` is a relative path.
-- A path install would write into a configuration file is not UTF-8, or contains a control character, backslash, `$` or quote.
-- Flatpak Steam's override file cannot be read, sets `FOSSILIZE_REPLAY_WRAPPER` to anything but the installed copy, or lists it in `unset-environment`.
+- `~/.local/bin/vulkan-fudger` exists and is not exactly the binary the environment.d file records, even if it is a copy of the binary being installed. Move it away, then rerun.
+- The binary path is not UTF-8, or contains a control character, backslash, `$` or quote.
 
-Install records the size and hash of the native binary and of the Flatpak copy separately in the environment.d file, and creates an absent destination without replacing a file that appears meanwhile. Records written by 0.1.0 cover only the native binary: install then refuses the existing Flatpak copy and uninstall leaves it, so move it away yourself. Uninstall removes a binary only if it still matches its record, and otherwise leaves it and says so. It removes the environment.d file only if it still holds exactly what install wrote. From Flatpak Steam's override file it first removes every line that sets `FOSSILIZE_REPLAY_WRAPPER` to exactly the installed copy, keeping the rest of the file and its mode unchanged, and changes nothing if the file changed meanwhile. If it cannot read that file, uninstall stops without changes. While the file sets `FOSSILIZE_REPLAY_WRAPPER` to anything else, uninstall leaves the Flatpak copy. Uninstall cleans up the Flatpak copy and entry even after Flatpak Steam itself was removed, and retains the wrapper cache and log.
+Install records the size and hash of the binary in the environment.d file, and creates an absent binary without replacing a file that appears meanwhile. If it cannot write the environment.d file, it removes the binary it just created or puts back the one it replaced, so a rerun works. An install by 0.1.0 is upgraded in place while its binary is unchanged.
+
+Uninstall changes nothing and exits with an error if the environment.d file differs in any byte from what install writes. Otherwise it removes that file first and then the binary, only if the binary still matches its record. If removing the file fails, the binary stays. Uninstall retains the wrapper cache and log.
+
+### Flatpak Steam
+
+Install and uninstall never change Flatpak Steam or run `flatpak`. When they find `~/.var/app/com.valvesoftware.Steam` or a Flatpak installation of it, they print the commands to run by hand. To hook it, copy the binary into its app directory, which the sandbox sees at the same path, and set a per-user override:
+
+```sh
+mkdir -p ~/.var/app/com.valvesoftware.Steam/.local/bin
+cp ~/.local/bin/vulkan-fudger ~/.var/app/com.valvesoftware.Steam/.local/bin/vulkan-fudger
+flatpak override --user --env=FOSSILIZE_REPLAY_WRAPPER="$HOME/.var/app/com.valvesoftware.Steam/.local/bin/vulkan-fudger" com.valvesoftware.Steam
+```
+
+Repeat the copy after each upgrade. To undo it, list the overrides with `flatpak override --user --show com.valvesoftware.Steam`. If the `FOSSILIZE_REPLAY_WRAPPER` line is the only one, `flatpak override --user --reset com.valvesoftware.Steam` removes it. Otherwise delete just that line from `~/.local/share/flatpak/overrides/com.valvesoftware.Steam`. Do not use `--unset-env`, which keeps an entry that unsets the variable. Then delete the copy. Version 0.1.0 set this up automatically. Later versions leave that copy and override as they are, so update or remove them by hand.
 
 Set `VULKAN_FUDGER_DISABLE=1` in Steam's environment to use stock replay. Set `VULKAN_FUDGER_MAX_TIER=1`, `2`, or `3` there to cap escalation. The default is `3`. With a cap of `1` or `2`, the wrapper keeps requesting that capped tier after it runs out of tracked work.
 
@@ -52,7 +64,7 @@ Fossilize invokes the wrapper through its own `FOSSILIZE_REPLAY_WRAPPER` hook. T
 - **T2** adds the rest of the local bucket. Without a known bucket, T1 uses all popular pipelines and T2 adds none.
 - **T3** restores the original input and arguments, allowing stock replay of all remaining work.
 
-Whitelists are cumulative and use the crowd database alone. Pipelines found only in the local capture wait for T3. Personal pipelines that are in the crowd database count as T1 work. On later invocations, the wrapper advances when at most 1% of the previously pending work for the issued tier remains, after three consecutive invocations show no progress, or after the same tier has been issued eight times. Replays that Steam interrupts count toward those eight. A new crowd database starts again at T1. So does a replayer cache that has lost at least 99% of its pipelines since stock replay was reached, because it was cleared. Smaller drops in the replayed count never reset the escalation.
+Whitelists are cumulative and use the crowd database alone. Pipelines found only in the local capture wait for T3. Personal pipelines that are in the crowd database count as T1 work. On later invocations, the wrapper advances when at most 1% of the previously pending work for the issued tier remains, after three consecutive invocations show no progress, or after the same tier has been issued eight times. Replays that Steam interrupts count toward those eight. A new crowd database starts again at T1. So does a replayer cache whose base archive has lost at least 99% of its pipelines since stock replay was reached, because it was cleared. The numbered shards beside it do not count for this, and smaller drops never reset the escalation.
 
 ## Results
 
@@ -75,7 +87,7 @@ Pipeline counts and Fossilize work-item counts use different units. See [design 
 
 The wrapper treats Steam and driver cache files as read-only. Steam's Fossilize replayer runs pipeline creation and the driver writes its own cache. The wrapper stores its summaries, state, whitelists, temporary UUID probe files, and log under `~/.cache/vulkan-fudger` or `$XDG_CACHE_HOME/vulkan-fudger`. It uses only absolute paths there, creates the directory private to your user, makes an existing one private, and refuses one that is a symlink or owned by someone else. It deletes its own whitelists, temporary files, and probe directories there after seven days without use. Planning runs in a separate process limited to 2 GiB of address space and 60 seconds. The process Steam starts does no cache or log I/O of its own and always continues into Fossilize.
 
-A native install writes `~/.local/bin/vulkan-fudger` and `~/.config/environment.d/50-vulkan-fudger.conf`, using `$XDG_CONFIG_HOME` for the hook when set. If Flatpak Steam is detected, installation also places a copy under `~/.var/app/com.valvesoftware.Steam/.local/bin/` and sets a per-user Flatpak override. The installer confines its writes to your home directory. The standalone `plan -o` command writes to the output path you specify.
+Install writes only `~/.local/bin/vulkan-fudger` and `~/.config/environment.d/50-vulkan-fudger.conf`, using `$XDG_CONFIG_HOME` for the hook when set. It confines its writes to your home directory and never changes Flatpak files. The standalone `plan -o` command writes to the output path you specify.
 
 The wrapper passes the original arguments through to Fossilize in these cases:
 
