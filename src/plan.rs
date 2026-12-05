@@ -343,11 +343,17 @@ pub fn compute_tiers(locals: &[&Summary], dbs: &[&Summary]) -> Tiers {
 }
 
 /// Pipelines recorded as replayed in Fossilize's replayer cache for one driver UUID:
-/// `<base>.<uuid>.foz` plus the per-process `<base>.<uuid>.<n>.foz` siblings.
-pub fn replayed(base: &str, uuid: &str) -> io::Result<HashSet<Key>> {
+/// `<base>.<uuid>.foz` plus the per-process `<base>.<uuid>.<n>.foz` siblings, and how many
+/// of them the base archive holds. Only the base archive's count is stable: Steam merges the
+/// numbered shards into it, so they come and go.
+pub fn replayed(base: &str, uuid: &str) -> io::Result<(HashSet<Key>, u64)> {
     let mut done = HashSet::new();
+    let mut in_base = 0;
     let names = std::iter::once(format!("{base}.{uuid}.foz")).chain((1..256).map(|n| format!("{base}.{uuid}.{n}.foz")));
-    for name in names {
+    for (i, name) in names.enumerate() {
+        if i == 1 {
+            in_base = done.len() as u64;
+        }
         match foz::scan_file(Path::new(&name), |_| false, |t, h, _, _| {
             if is_pipeline(t) {
                 done.insert((t, h));
@@ -358,7 +364,7 @@ pub fn replayed(base: &str, uuid: &str) -> io::Result<HashSet<Key>> {
             r => r?,
         }
     }
-    Ok(done)
+    Ok((done, in_base))
 }
 
 /// The application infos a whitelist lists: this machine's (`t.mine`) found in the replayed
@@ -389,7 +395,7 @@ pub fn pending(t: &Tiers, crowd: &Summary, done: &HashSet<Key>) -> (u64, u64) {
 /// Escalation state for one replayer cache and driver: the tier last issued, how much work
 /// in tiers <= that tier was pending when it was issued, how many invocations in a row it
 /// made no progress, how many times in total that tier has been issued, and how many
-/// pipelines the replayer cache held then.
+/// pipelines the replayer cache's base archive held then.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Issued {
     pub tier: u8,
@@ -411,8 +417,8 @@ pub const ISSUE_CAP: u32 = 8;
 /// skipped are never recorded as replayed, so a finished tier keeps a few leftovers), after
 /// `STRIKES` invocations without progress, or after `ISSUE_CAP` issues of the same tier, so
 /// nothing can pin us below `max`. Only after stock replay was reached does a replayer cache
-/// that lost at least 99% of its pipelines (`replayed`) count as cleared and start afresh:
-/// smaller drops (shards appearing and being merged) never reset the escalation.
+/// whose base archive lost at least 99% of its pipelines (`replayed`) count as cleared and
+/// start afresh: smaller drops never reset the escalation.
 pub fn choose_tier(p1: u64, p2: u64, replayed: u64, prev: Option<Issued>, max: u8) -> Issued {
     let prev = prev.filter(|s| s.tier < 3 || s.replayed == 0 || replayed * 100 > s.replayed);
     let upto = |k: u8| if k <= 1 { p1 } else { p1 + p2 };
@@ -685,7 +691,7 @@ mod tests {
         foz::write_whitelist(Path::new(&format!("{base}.cafe.3.foz")), [(7, 2), (4, 5)]).unwrap();
         foz::write_whitelist(Path::new(&format!("{base}.beef.foz")), [(6, 9)]).unwrap();
         let done = replayed(&base, "cafe").unwrap();
-        assert_eq!(done, HashSet::from([(6, 1), (7, 2)]));
+        assert_eq!(done, (HashSet::from([(6, 1), (7, 2)]), 1));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

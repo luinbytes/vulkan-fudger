@@ -332,7 +332,7 @@ fn decide(original: &OsStr, as_limit: u64, args: &[OsString]) -> Result<Decision
     let mask = whitelist_mask(&my_apps);
     // Progress is read under the lock, so concurrent planners decide in the order they record.
     let state = State::lock(&cache, &base, &uuid, crowd_db.id)?;
-    let done = plan::replayed(&base, &uuid).map_err(|e| format!("replayer cache: {e}"))?;
+    let (done, in_base) = plan::replayed(&base, &uuid).map_err(|e| format!("replayer cache: {e}"))?;
     let (p1, p2) = plan::pending(&tiers, crowd, &done);
     let prev = match state.read() {
         Ok(prev) => prev,
@@ -343,7 +343,7 @@ fn decide(original: &OsStr, as_limit: u64, args: &[OsString]) -> Result<Decision
             ));
         }
     };
-    let issued = plan::choose_tier(p1, p2, done.len() as u64, prev, max);
+    let issued = plan::choose_tier(p1, p2, in_base, prev, max);
     let mut line = format!(
         "tier={} strikes={} issued={} t0={} t1={} t2={} pending1={p1} pending2={p2} replayed={} total={} apps={} uuid={uuid} cache={base}",
         issued.tier,
@@ -626,6 +626,36 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn shard_rotation_is_not_a_clear() {
+        let dir = temp_dir("shards");
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let base = dir.join("replay_cache").to_str().unwrap().to_string();
+        foz::write_whitelist(Path::new(&format!("{base}.aaaa.foz")), [(6, 1)]).unwrap();
+        let shard = format!("{base}.aaaa.1.foz");
+        // A numbered shard with 100 unrelated pipelines appears and goes while the base
+        // archive keeps its one: stock replay is reached once and stays.
+        let seen: Vec<u8> = (0..24)
+            .map(|n| {
+                if n % 2 == 0 {
+                    foz::write_whitelist(Path::new(&shard), (100..200).map(|h| (6, h))).unwrap();
+                } else {
+                    std::fs::remove_file(&shard).unwrap();
+                }
+                let (_, in_base) = plan::replayed(&base, "aaaa").unwrap();
+                step_with(&cache, &base, "aaaa", 1, (10, 5), in_base).unwrap()
+            })
+            .collect();
+        assert_eq!(seen[..6], [1, 1, 1, 2, 2, 2]);
+        assert!(seen[6..].iter().all(|&t| t == 3), "{seen:?}");
+        // Clearing the base archive is a clear: tier 1 again.
+        std::fs::remove_file(format!("{base}.aaaa.foz")).unwrap();
+        let (_, in_base) = plan::replayed(&base, "aaaa").unwrap();
+        assert_eq!(step_with(&cache, &base, "aaaa", 1, (10, 5), in_base), Some(1));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
