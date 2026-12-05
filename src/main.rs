@@ -120,6 +120,15 @@ pub fn write_atomic(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>)
     result
 }
 
+/// Writes `path` via a fresh temporary file in the same directory and a hard link, failing
+/// if `path` already exists.
+pub fn create_new(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let (tmp, mut f) = create_temp(path)?;
+    let result = fill(&mut f).and_then(|_| std::fs::hard_link(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
 /// Makes `data` visible at `path` without ever replacing an existing file. Succeeds if
 /// `path` already holds exactly `data`.
 pub fn publish(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -132,10 +141,7 @@ pub fn publish(path: &Path, data: &[u8]) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         r => return r,
     }
-    let (tmp, mut f) = create_temp(path)?;
-    let result = f.write_all(data).and_then(|_| std::fs::hard_link(&tmp, path));
-    let _ = std::fs::remove_file(&tmp);
-    match result {
+    match create_new(path, |f| f.write_all(data)) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => same(),
         r => r,
     }
@@ -270,10 +276,23 @@ fn plan_cmd(args: &[String]) -> Result<(), String> {
     if !t.has_links {
         return Err("databases contain no application links; nothing to prioritise".into());
     }
+    // The same application infos and mask as wrapper mode.
+    let replayed: Vec<&plan::Summary> = dbs[a.locals.len()..].iter().map(|d| &d.summary).collect();
+    let apps = plan::whitelist_apps(&t, &replayed)?;
+    let selected: Vec<foz::Key> = t.upto(a.tier).collect();
+    if !plan::any_replayable(&selected, &replayed) {
+        return Err(format!("no tier-{} pipeline is in the replayed databases; nothing written", a.tier));
+    }
     let deps = dependencies(&a, &dbs, &t, a.tier, &cache)?;
-    let n = t.upto(a.tier).count();
-    foz::write_whitelist(Path::new(&out), t.upto(a.tier).chain(deps.added.iter().copied())).map_err(|e| format!("{out}: {e}"))?;
-    println!("wrote {out}: tier {} whitelist, {n} pipelines and {} parent pipelines", a.tier, deps.added.len());
-    println!("use: fossilize_replay ... --on-disk-replay-whitelist {out} --on-disk-replay-whitelist-mask 2c0");
+    let n = selected.len();
+    let keys = apps.iter().map(|&app| (foz::TAG_APPINFO, app)).chain(selected).chain(deps.added.iter().copied());
+    foz::write_whitelist(Path::new(&out), keys).map_err(|e| format!("{out}: {e}"))?;
+    println!(
+        "wrote {out}: tier {} whitelist, {} application infos, {n} pipelines and {} parent pipelines",
+        a.tier,
+        apps.len(),
+        deps.added.len()
+    );
+    println!("use: fossilize_replay ... --on-disk-replay-whitelist {out} --on-disk-replay-whitelist-mask {}", wrapper::whitelist_mask(&apps));
     Ok(())
 }

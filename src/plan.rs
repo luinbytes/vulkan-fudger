@@ -343,11 +343,17 @@ pub fn compute_tiers(locals: &[&Summary], dbs: &[&Summary]) -> Tiers {
 }
 
 /// Pipelines recorded as replayed in Fossilize's replayer cache for one driver UUID:
-/// `<base>.<uuid>.foz` plus the per-process `<base>.<uuid>.<n>.foz` siblings.
-pub fn replayed(base: &str, uuid: &str) -> io::Result<HashSet<Key>> {
+/// `<base>.<uuid>.foz` plus the per-process `<base>.<uuid>.<n>.foz` siblings, and how many
+/// of them the base archive holds. Only the base archive's count is stable: Steam merges the
+/// numbered shards into it, so they come and go.
+pub fn replayed(base: &str, uuid: &str) -> io::Result<(HashSet<Key>, u64)> {
     let mut done = HashSet::new();
+    let mut in_base = 0;
     let names = std::iter::once(format!("{base}.{uuid}.foz")).chain((1..256).map(|n| format!("{base}.{uuid}.{n}.foz")));
-    for name in names {
+    for (i, name) in names.enumerate() {
+        if i == 1 {
+            in_base = done.len() as u64;
+        }
         match foz::scan_file(Path::new(&name), |_| false, |t, h, _, _| {
             if is_pipeline(t) {
                 done.insert((t, h));
@@ -358,18 +364,45 @@ pub fn replayed(base: &str, uuid: &str) -> io::Result<HashSet<Key>> {
             r => r?,
         }
     }
-    Ok(done)
+    Ok((done, in_base))
+}
+
+/// The application infos a whitelist lists: this machine's (`t.mine`) found in the replayed
+/// databases, since fossilize_replay creates its device from the first one it replays. An
+/// error when there are local ones but none of them is there.
+pub fn whitelist_apps(t: &Tiers, dbs: &[&Summary]) -> Result<Vec<u64>, String> {
+    let apps: Vec<u64> = t.mine.iter().copied().filter(|a| dbs.iter().any(|s| s.apps.binary_search(a).is_ok())).collect();
+    if !t.mine.is_empty() && apps.is_empty() {
+        return Err("no local application info in the crowd database".into());
+    }
+    Ok(apps)
+}
+
+/// Whether a whitelist of `selected` replays anything from `dbs`: one listing only
+/// application infos and pipelines they lack replays nothing and reports success.
+pub fn any_replayable(selected: &[Key], dbs: &[&Summary]) -> bool {
+    selected.iter().any(|&k| dbs.iter().any(|s| s.offset(k).is_some()))
+}
+
+/// Work not yet replayed in tiers 1 and 2. Tier 1 includes the personal pipelines a
+/// whitelist can replay (those in the crowd database), since both whitelists list them.
+pub fn pending(t: &Tiers, crowd: &Summary, done: &HashSet<Key>) -> (u64, u64) {
+    let left = |k: &&Key| !done.contains(*k);
+    let t0 = t.t0.iter().filter(|&&k| crowd.offset(k).is_some());
+    (t0.chain(&t.t1).filter(left).count() as u64, t.t2.iter().filter(left).count() as u64)
 }
 
 /// Escalation state for one replayer cache and driver: the tier last issued, how much work
 /// in tiers <= that tier was pending when it was issued, how many invocations in a row it
-/// made no progress, and how many times in total that tier has been issued.
+/// made no progress, how many times in total that tier has been issued, and how many
+/// pipelines the replayer cache's base archive held then.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Issued {
     pub tier: u8,
     pub pending: u64,
     pub strikes: u8,
     pub count: u32,
+    pub replayed: u64,
 }
 
 /// Consecutive no-progress invocations before escalating. Steam often kills a replay as
@@ -383,8 +416,11 @@ pub const ISSUE_CAP: u32 = 8;
 /// tier. Escalates when at most 1% of the issued tier is left (pipelines that fail or are
 /// skipped are never recorded as replayed, so a finished tier keeps a few leftovers), after
 /// `STRIKES` invocations without progress, or after `ISSUE_CAP` issues of the same tier, so
-/// nothing can pin us below `max`.
-pub fn choose_tier(p1: u64, p2: u64, prev: Option<Issued>, max: u8) -> Issued {
+/// nothing can pin us below `max`. Only after stock replay was reached does a replayer cache
+/// whose base archive lost at least 99% of its pipelines (`replayed`) count as cleared and
+/// start afresh: smaller drops never reset the escalation.
+pub fn choose_tier(p1: u64, p2: u64, replayed: u64, prev: Option<Issued>, max: u8) -> Issued {
+    let prev = prev.filter(|s| s.tier < 3 || s.replayed == 0 || replayed * 100 > s.replayed);
     let upto = |k: u8| if k <= 1 { p1 } else { p1 + p2 };
     let lowest = if p1 > 0 { 1 } else if p2 > 0 { 2 } else { 3 };
     let (mut tier, mut strikes) = match prev {
@@ -408,7 +444,7 @@ pub fn choose_tier(p1: u64, p2: u64, prev: Option<Issued>, max: u8) -> Issued {
         (tier, strikes, count) = (tier + 1, 0, 1);
     }
     let tier = tier.min(max);
-    Issued { tier, pending: upto(tier), strikes, count }
+    Issued { tier, pending: upto(tier), strikes, count, replayed }
 }
 
 #[cfg(test)]
@@ -456,31 +492,60 @@ mod tests {
     }
 
     #[test]
+    fn pending_includes_replayable_personal_pipelines() {
+        let (me, a) = (100, 200);
+        // (6, 1) is personal and in the crowd database, (6, 9) is personal only.
+        let local = summary(&[me], &[(6, 1), (6, 9)], &[]);
+        let crowd = summary(&[me, a], &[(6, 1), (6, 2), (6, 3)], &[((6, 1), me), ((6, 2), me), ((6, 2), a), ((6, 3), me)]);
+        let t = compute_tiers(&[&local], &[&crowd]);
+        assert_eq!((t.t1.as_slice(), t.t2.as_slice()), (&[(6, 2)][..], &[(6, 3)][..]));
+        // Whitelisted application infos: mine that the crowd has; none without a local capture.
+        assert_eq!(whitelist_apps(&t, &[&crowd]), Ok(vec![me]));
+        assert_eq!(whitelist_apps(&compute_tiers(&[], &[&crowd]), &[&crowd]), Ok(vec![]));
+        let stranger = summary(&[a], &[(6, 2)], &[((6, 2), a)]);
+        assert!(whitelist_apps(&t, &[&stranger]).is_err());
+        // Tier 1 replayed but a personal pipeline is not: still tier 1, not the whole bucket.
+        let done = HashSet::from([(6, 2)]);
+        assert_eq!(pending(&t, &crowd, &done), (1, 1));
+        assert_eq!(choose_tier(1, 1, 0, None, 3).tier, 1);
+        // A pipeline only the local capture has waits for tier 3 and never holds tier 1.
+        let done = HashSet::from([(6, 1), (6, 2)]);
+        assert_eq!(pending(&t, &crowd, &done), (0, 1));
+        // A selection of local-only pipelines replays nothing.
+        assert!(!any_replayable(&[(6, 9)], &[&crowd]));
+        assert!(any_replayable(&[(6, 9), (6, 3)], &[&stranger, &crowd]));
+    }
+
+    #[test]
     fn escalation() {
-        let i = |tier, pending, strikes| Some(Issued { tier, pending, strikes, count: 1 });
+        let i = |tier, pending, strikes| Some(Issued { tier, pending, strikes, count: 1, replayed: 0 });
         // Fresh: lowest tier with work.
-        assert_eq!(choose_tier(10, 5, None, 3), Issued { tier: 1, pending: 10, strikes: 0, count: 1 });
-        assert_eq!(choose_tier(0, 5, None, 3).tier, 2);
-        assert_eq!(choose_tier(0, 0, None, 3).tier, 3);
+        assert_eq!(choose_tier(10, 5, 0, None, 3), Issued { tier: 1, pending: 10, strikes: 0, count: 1, replayed: 0 });
+        assert_eq!(choose_tier(0, 5, 0, None, 3).tier, 2);
+        assert_eq!(choose_tier(0, 0, 0, None, 3).tier, 3);
         // Progress on the issued tier: stay.
-        assert_eq!(choose_tier(4, 5, i(1, 10, 2), 3), Issued { tier: 1, pending: 4, strikes: 0, count: 2 });
+        assert_eq!(choose_tier(4, 5, 0, i(1, 10, 2), 3), Issued { tier: 1, pending: 4, strikes: 0, count: 2, replayed: 0 });
         // No progress (interrupted run, or pipelines that never get recorded): strike, then escalate.
-        assert_eq!(choose_tier(4, 5, i(1, 4, 0), 3), Issued { tier: 1, pending: 4, strikes: 1, count: 2 });
-        assert_eq!(choose_tier(4, 5, i(1, 4, 1), 3).strikes, 2);
-        assert_eq!(choose_tier(4, 5, i(1, 4, 2), 3), Issued { tier: 2, pending: 9, strikes: 0, count: 1 });
-        assert_eq!(choose_tier(4, 5, i(2, 9, 2), 3).tier, 3);
+        assert_eq!(choose_tier(4, 5, 0, i(1, 4, 0), 3), Issued { tier: 1, pending: 4, strikes: 1, count: 2, replayed: 0 });
+        assert_eq!(choose_tier(4, 5, 0, i(1, 4, 1), 3).strikes, 2);
+        assert_eq!(choose_tier(4, 5, 0, i(1, 4, 2), 3), Issued { tier: 2, pending: 9, strikes: 0, count: 1, replayed: 0 });
+        assert_eq!(choose_tier(4, 5, 0, i(2, 9, 2), 3).tier, 3);
         // Essentially finished (<= 1% left, e.g. skipped pipelines): escalate at once.
-        assert_eq!(choose_tier(20, 5, i(1, 6884, 0), 3).tier, 2);
-        assert_eq!(choose_tier(69, 5, i(1, 6884, 0), 3).tier, 1);
+        assert_eq!(choose_tier(20, 5, 0, i(1, 6884, 0), 3).tier, 2);
+        assert_eq!(choose_tier(69, 5, 0, i(1, 6884, 0), 3).tier, 1);
         // Never drop below an escalated tier while a lower tier is stuck.
-        assert_eq!(choose_tier(4, 1, i(2, 9, 0), 3).tier, 2);
+        assert_eq!(choose_tier(4, 1, 0, i(2, 9, 0), 3).tier, 2);
         // Lower tiers finished: move up even without state.
-        assert_eq!(choose_tier(0, 5, i(1, 10, 0), 3).tier, 2);
+        assert_eq!(choose_tier(0, 5, 0, i(1, 10, 0), 3).tier, 2);
         // Passthrough is sticky.
-        assert_eq!(choose_tier(3, 0, i(3, 3, 0), 3).tier, 3);
+        assert_eq!(choose_tier(3, 0, 0, i(3, 3, 0), 3).tier, 3);
         // Capped: everything done still issues the tier-2 whitelist.
-        assert_eq!(choose_tier(0, 0, i(2, 9, 0), 2).tier, 2);
-        assert_eq!(choose_tier(0, 0, None, 2).tier, 2);
+        assert_eq!(choose_tier(0, 0, 0, i(2, 9, 0), 2).tier, 2);
+        assert_eq!(choose_tier(0, 0, 0, None, 2).tier, 2);
+        // A replayer cache that shrank was cleared: start again at the lowest tier with work.
+        let done = Some(Issued { tier: 3, pending: 0, strikes: 0, count: 1, replayed: 5000 });
+        assert_eq!(choose_tier(10, 5, 5000, done, 3).tier, 3);
+        assert_eq!(choose_tier(10, 5, 0, done, 3), Issued { tier: 1, pending: 10, strikes: 0, count: 1, replayed: 0 });
     }
 
     #[test]
@@ -491,14 +556,46 @@ mod tests {
         let mut tiers = vec![];
         for n in 0..12 {
             let p1 = if n % 2 == 0 { 20 } else { 10 };
-            let s = choose_tier(p1, 5, prev, 3);
+            let s = choose_tier(p1, 5, 0, prev, 3);
             tiers.push(s.tier);
             prev = Some(s);
         }
         assert_eq!(tiers, [1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2]);
         // At the cap tier it stays.
-        let s = choose_tier(20, 5, Some(Issued { tier: 1, pending: 10, strikes: 0, count: ISSUE_CAP }), 1);
+        let s = choose_tier(20, 5, 0, Some(Issued { tier: 1, pending: 10, strikes: 0, count: ISSUE_CAP, replayed: 0 }), 1);
         assert_eq!(s.tier, 1);
+    }
+
+    #[test]
+    fn replayed_count_drops_keep_the_budget() {
+        // A numbered replayer-cache shard gaining and losing one unrelated key: the count drops
+        // every other run, with pending work flat or moving back and forth.
+        let flat: fn(u64) -> u64 = |_| 10;
+        let wobbly: fn(u64) -> u64 = |n| if n % 2 == 0 { 20 } else { 10 };
+        for pending in [flat, wobbly] {
+            let mut prev = None;
+            let mut tiers = vec![];
+            for n in 0..40 {
+                let s = choose_tier(pending(n), 5, 5000 - n % 2, prev, 3);
+                tiers.push(s.tier);
+                prev = Some(s);
+            }
+            let issued = tiers.iter().filter(|&&t| t < 3).count();
+            assert!(issued <= 2 * ISSUE_CAP as usize, "{tiers:?}");
+            assert!(tiers[issued..].iter().all(|&t| t == 3), "stock from then on: {tiers:?}");
+        }
+        // Before stock replay was reached, even a drop to nothing keeps the budget.
+        let capped = Some(Issued { tier: 1, pending: 10, strikes: 0, count: ISSUE_CAP, replayed: 5000 });
+        assert_eq!(choose_tier(20, 5, 0, capped, 3).tier, 2);
+        // Cleared after stock replay: tier 1 again, then on from there.
+        let done = Some(Issued { tier: 3, pending: 0, strikes: 0, count: 1, replayed: 5000 });
+        assert_eq!(choose_tier(600, 300, 4999, done, 3).tier, 3);
+        let s = choose_tier(600, 300, 0, done, 3);
+        assert_eq!((s.tier, s.count), (1, 1));
+        assert_eq!(choose_tier(500, 300, 100, Some(s), 3).count, 2);
+        // A replayer cache that never records anything does not restart.
+        let empty = Some(Issued { tier: 3, pending: 15, strikes: 0, count: 1, replayed: 0 });
+        assert_eq!(choose_tier(10, 5, 0, empty, 3).tier, 3);
     }
 
     #[test]
@@ -594,7 +691,7 @@ mod tests {
         foz::write_whitelist(Path::new(&format!("{base}.cafe.3.foz")), [(7, 2), (4, 5)]).unwrap();
         foz::write_whitelist(Path::new(&format!("{base}.beef.foz")), [(6, 9)]).unwrap();
         let done = replayed(&base, "cafe").unwrap();
-        assert_eq!(done, HashSet::from([(6, 1), (7, 2)]));
+        assert_eq!(done, (HashSet::from([(6, 1), (7, 2)]), 1));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

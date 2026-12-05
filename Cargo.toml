@@ -1,6 +1,6 @@
 [package]
 name = "vulkan-fudger"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Prioritising wrapper for Steam's Fossilize shader pre-caching"
 license = "MIT"

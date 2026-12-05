@@ -178,6 +178,11 @@ fn read_decision(child: &mut Child, deadline: Instant) -> Option<Vec<u8>> {
     None
 }
 
+/// The mask for a whitelist that lists `apps` (application infos) besides pipelines.
+pub fn whitelist_mask(apps: &[u64]) -> &'static str {
+    if apps.is_empty() { MASK_PIPELINES } else { MASK_APPINFO_AND_PIPELINES }
+}
+
 fn encode_decision(mask: &str, whitelist: &str) -> String {
     format!("W {mask} {whitelist}\n")
 }
@@ -254,6 +259,28 @@ fn log_line(line: &str) {
     }
 }
 
+fn hex16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn hex_name(name: &str, prefix: &str, suffix: &str) -> bool {
+    name.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)).is_some_and(hex16)
+}
+
+fn prunable_file(name: &str) -> bool {
+    if hex_name(name, "whitelist-", ".foz") {
+        return true;
+    }
+    // create_temp appends this suffix to the exact cache file it is publishing.
+    let Some((base, nonce)) = name.rsplit_once(".tmp.") else { return false };
+    hex16(nonce)
+        && (hex_name(base, "whitelist-", ".foz")
+            || hex_name(base, "state-", "")
+            || hex_name(base, "db-", ".bin")
+            || hex_name(base, "deps-", "-1.bin")
+            || hex_name(base, "deps-", "-2.bin"))
+}
+
 /// Deletes our own whitelists, temporary files and probe directories in `cache` last
 /// modified more than `PRUNE_AGE` before `now`, except `keep`. Symlinks and anything else
 /// are left alone.
@@ -268,9 +295,9 @@ fn prune(cache: &Path, keep: Option<&Path>, now: SystemTime) {
         if !old || keep == Some(path.as_path()) {
             continue;
         }
-        if m.is_file() && ((name.starts_with("whitelist-") && name.ends_with(".foz")) || name.contains(".tmp.")) {
+        if m.is_file() && prunable_file(name) {
             let _ = std::fs::remove_file(&path);
-        } else if m.is_dir() && name.starts_with("probe-") {
+        } else if m.is_dir() && hex_name(name, "probe-", "") {
             for f in PROBE_FILES {
                 if std::fs::symlink_metadata(path.join(f)).is_ok_and(|m| m.is_file()) {
                     let _ = std::fs::remove_file(path.join(f));
@@ -320,18 +347,15 @@ fn decide(original: &OsStr, as_limit: u64, args: &[OsString]) -> Result<Decision
     if !tiers.has_links {
         return pass("no application links in databases");
     }
-    // fossilize_replay creates its device from the first application info it replays. Keep
-    // it this machine's by whitelisting only our application infos.
-    let my_apps: Vec<u64> = tiers.mine.iter().copied().filter(|a| crowd.apps.binary_search(a).is_ok()).collect();
-    if !tiers.mine.is_empty() && my_apps.is_empty() {
-        return pass("no local application info in the crowd database");
-    }
-    let mask = if my_apps.is_empty() { MASK_PIPELINES } else { MASK_APPINFO_AND_PIPELINES };
-    let done = plan::replayed(&base, &uuid).map_err(|e| format!("replayer cache: {e}"))?;
-    let pending = |v: &[Key]| v.iter().filter(|k| !done.contains(k)).count() as u64;
-    let (p1, p2) = (pending(&tiers.t1), pending(&tiers.t2));
-
+    let my_apps = match plan::whitelist_apps(&tiers, &[crowd]) {
+        Ok(apps) => apps,
+        Err(why) => return pass(&why),
+    };
+    let mask = whitelist_mask(&my_apps);
+    // Progress is read under the lock, so concurrent planners decide in the order they record.
     let state = State::lock(&cache, &base, &uuid, crowd_db.id)?;
+    let (done, in_base) = plan::replayed(&base, &uuid).map_err(|e| format!("replayer cache: {e}"))?;
+    let (p1, p2) = plan::pending(&tiers, crowd, &done);
     let prev = match state.read() {
         Ok(prev) => prev,
         Err(()) => {
@@ -341,7 +365,7 @@ fn decide(original: &OsStr, as_limit: u64, args: &[OsString]) -> Result<Decision
             ));
         }
     };
-    let issued = plan::choose_tier(p1, p2, prev, max);
+    let issued = plan::choose_tier(p1, p2, in_base, prev, max);
     let mut line = format!(
         "tier={} strikes={} issued={} t0={} t1={} t2={} pending1={p1} pending2={p2} replayed={} total={} apps={} uuid={uuid} cache={base}",
         issued.tier,
@@ -360,7 +384,7 @@ fn decide(original: &OsStr, as_limit: u64, args: &[OsString]) -> Result<Decision
     }
     let selected: Vec<Key> = tiers.upto(issued.tier).collect();
     // A whitelist of application info alone replays nothing and reports success.
-    if !selected.iter().any(|&k| crowd.offset(k).is_some()) {
+    if !plan::any_replayable(&selected, &[crowd]) {
         return pass(&format!("no tier-{} pipeline is in the crowd database; {line}", issued.tier));
     }
     let deps = plan::dependencies(crowd_db, &selected, issued.tier, &cache, start + DEPS_BUDGET)
@@ -431,12 +455,18 @@ impl State {
         let lines: Vec<&str> = text.strip_prefix(&self.head).ok_or(())?.split_terminator('\n').collect();
         let [db, nums] = lines[..] else { return Err(()) };
         let f: Vec<&str> = nums.split(' ').collect();
-        let [t, p, s, c] = f[..] else { return Err(()) };
+        // Records written before the replayed count was kept have four numbers.
+        let (t, p, s, c, r) = match f[..] {
+            [t, p, s, c] => (t, p, s, c, "0"),
+            [t, p, s, c, r] => (t, p, s, c, r),
+            _ => return Err(()),
+        };
         let issued = Issued {
             tier: t.parse().map_err(drop)?,
             pending: p.parse().map_err(drop)?,
             strikes: s.parse().map_err(drop)?,
             count: c.parse().map_err(drop)?,
+            replayed: r.parse().map_err(drop)?,
         };
         if !(1..=3).contains(&issued.tier) {
             return Err(());
@@ -445,7 +475,9 @@ impl State {
     }
 
     fn write(&self, i: Issued) -> Result<(), String> {
-        write_atomic(&self.path, |f| write!(f, "{}{}\n{} {} {} {}\n", self.head, self.db, i.tier, i.pending, i.strikes, i.count))
+        write_atomic(&self.path, |f| {
+            write!(f, "{}{}\n{} {} {} {} {}\n", self.head, self.db, i.tier, i.pending, i.strikes, i.count, i.replayed)
+        })
             .map_err(|e| format!("{}: {e}", self.path.display()))
     }
 
@@ -600,10 +632,14 @@ mod tests {
 
     /// One planner invocation's state step, as `decide` does it.
     fn step(cache: &Path, base: &str, uuid: &str, db: u64) -> Option<u8> {
+        step_with(cache, base, uuid, db, (10, 5), 0)
+    }
+
+    fn step_with(cache: &Path, base: &str, uuid: &str, db: u64, (p1, p2): (u64, u64), replayed: u64) -> Option<u8> {
         let state = State::lock(cache, base, uuid, [db, 0, 0, 0]).unwrap();
         match state.read() {
             Ok(prev) => {
-                let issued = plan::choose_tier(10, 5, prev, 3);
+                let issued = plan::choose_tier(p1, p2, replayed, prev, 3);
                 state.write(issued).unwrap();
                 Some(issued.tier)
             }
@@ -612,6 +648,36 @@ mod tests {
                 None
             }
         }
+    }
+
+    #[test]
+    fn shard_rotation_is_not_a_clear() {
+        let dir = temp_dir("shards");
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let base = dir.join("replay_cache").to_str().unwrap().to_string();
+        foz::write_whitelist(Path::new(&format!("{base}.aaaa.foz")), [(6, 1)]).unwrap();
+        let shard = format!("{base}.aaaa.1.foz");
+        // A numbered shard with 100 unrelated pipelines appears and goes while the base
+        // archive keeps its one: stock replay is reached once and stays.
+        let seen: Vec<u8> = (0..24)
+            .map(|n| {
+                if n % 2 == 0 {
+                    foz::write_whitelist(Path::new(&shard), (100..200).map(|h| (6, h))).unwrap();
+                } else {
+                    std::fs::remove_file(&shard).unwrap();
+                }
+                let (_, in_base) = plan::replayed(&base, "aaaa").unwrap();
+                step_with(&cache, &base, "aaaa", 1, (10, 5), in_base).unwrap()
+            })
+            .collect();
+        assert_eq!(seen[..6], [1, 1, 1, 2, 2, 2]);
+        assert!(seen[6..].iter().all(|&t| t == 3), "{seen:?}");
+        // Clearing the base archive is a clear: tier 1 again.
+        std::fs::remove_file(format!("{base}.aaaa.foz")).unwrap();
+        let (_, in_base) = plan::replayed(&base, "aaaa").unwrap();
+        assert_eq!(step_with(&cache, &base, "aaaa", 1, (10, 5), in_base), Some(1));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -642,23 +708,58 @@ mod tests {
         std::fs::write(&path, "garbage").unwrap();
         assert_eq!(step(&cache, "/rc/replay_cache", "aaaa", 2), None);
         assert_eq!(step(&cache, "/rc/replay_cache", "aaaa", 2), Some(1));
+
+        // Everything replayed, so stock replay; then the replayer cache is cleared (same
+        // UUID and database): the replayed count read back from the state starts it afresh.
+        assert_eq!(step_with(&cache, "/rc/c", "aaaa", 1, (0, 0), 900), Some(3));
+        assert_eq!(step_with(&cache, "/rc/c", "aaaa", 1, (0, 0), 900), Some(3));
+        assert_eq!(step_with(&cache, "/rc/c", "aaaa", 1, (600, 300), 0), Some(1));
+        // A count that drops by one every other run (a shard key coming and going) never
+        // restarts: three strikes per tier, then stock replay for good.
+        let seen: Vec<u8> = (0..20).map(|n| step_with(&cache, "/rc/alt", "aaaa", 1, (10, 5), 5000 - n % 2).unwrap()).collect();
+        assert_eq!(seen[..6], [1, 1, 1, 2, 2, 2]);
+        assert!(seen[6..].iter().all(|&t| t == 3), "{seen:?}");
+        // A record from before the count was kept still reads.
+        let path = cache.join(format!("state-{:016x}", plan::fnv(b"/rc/c\0aaaa")));
+        let old = std::fs::read_to_string(&path).unwrap().replace(" 1 0\n", " 1\n");
+        std::fs::write(&path, old).unwrap();
+        let state = State::lock(&cache, "/rc/c", "aaaa", [1, 0, 0, 0]).unwrap();
+        assert_eq!(state.read().unwrap().unwrap().replayed, 0);
+        drop(state);
         std::fs::remove_dir_all(cache).unwrap();
     }
 
     #[test]
     fn prune_removes_only_our_old_files() {
         let dir = temp_dir("prune");
-        for f in ["whitelist-1.foz", "whitelist-2.foz", "whitelist-3.foz", "state-1", "db-1.bin", "log", "x.tmp.abc", "other.foz"] {
+        let data = foz::whitelist_bytes([(6, 1)]);
+        let old_whitelist = format!("whitelist-{:016x}.foz", plan::fnv(&data));
+        publish(&dir.join(&old_whitelist), &data).unwrap();
+        let temps = [
+            old_whitelist.as_str(), "state-0000000000000001", "db-0000000000000001.bin",
+            "deps-0000000000000001-1.bin", "deps-0000000000000001-2.bin",
+        ].map(|base| crate::create_temp(&dir.join(base)).unwrap().0);
+        let keep = dir.join("whitelist-0000000000000002.foz");
+        std::fs::write(&keep, "x").unwrap();
+        for f in [
+            "measurements.tmp.csv", "measurements.tmp.0123456789abcdef", "whitelist-beamng-custom.foz",
+            "whitelist-0123456789ABCDEF.foz", "whitelist-0000000000000001.foz.tmp.short", "state-1", "db-1.bin", "log", "other.foz",
+            "deps-0000000000000001-3.bin.tmp.0123456789abcdef",
+        ] {
             std::fs::write(dir.join(f), "x").unwrap();
         }
-        std::fs::create_dir(dir.join("probe-1")).unwrap();
-        std::fs::write(dir.join("probe-1/empty.foz"), "x").unwrap();
-        std::fs::create_dir(dir.join("probe-2")).unwrap();
-        std::fs::write(dir.join("probe-2/mine"), "x").unwrap();
+        let old_probe = format!("probe-{}", random_hex().unwrap());
+        std::fs::create_dir(dir.join(&old_probe)).unwrap();
+        std::fs::write(dir.join(&old_probe).join("empty.foz"), "x").unwrap();
+        std::fs::create_dir(dir.join("probe-0000000000000002")).unwrap();
+        std::fs::write(dir.join("probe-0000000000000002/mine"), "x").unwrap();
+        std::fs::create_dir(dir.join("probe-custom")).unwrap();
+        std::fs::write(dir.join("probe-custom/empty.foz"), "x").unwrap();
         std::fs::create_dir(dir.join("target")).unwrap();
-        std::fs::write(dir.join("target/whitelist-9.foz"), "x").unwrap();
-        std::os::unix::fs::symlink(dir.join("target/whitelist-9.foz"), dir.join("whitelist-9.foz")).unwrap();
-        std::os::unix::fs::symlink(dir.join("target"), dir.join("probe-3")).unwrap();
+        let target = dir.join("target/whitelist-0000000000000009.foz");
+        std::fs::write(&target, "x").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(target.file_name().unwrap())).unwrap();
+        std::os::unix::fs::symlink(dir.join("target"), dir.join("probe-0000000000000003")).unwrap();
         let ls = || {
             let mut v: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
             v.sort();
@@ -670,12 +771,13 @@ mod tests {
         assert_eq!(ls(), before);
         // Eight days on: our whitelists, temp files and probe dirs go, except the one issued
         // now, a probe dir with foreign content, symlinks and everything else.
-        prune(&dir, Some(&dir.join("whitelist-2.foz")), SystemTime::now() + Duration::from_secs(8 * 24 * 3600));
-        assert_eq!(
-            ls(),
-            ["db-1.bin", "log", "other.foz", "probe-2", "probe-3", "state-1", "target", "whitelist-2.foz", "whitelist-9.foz"]
-        );
-        assert!(dir.join("target/whitelist-9.foz").exists());
+        prune(&dir, Some(&keep), SystemTime::now() + Duration::from_secs(8 * 24 * 3600));
+        let mut removed = vec![old_whitelist.as_str(), old_probe.as_str()];
+        removed.extend(temps.iter().map(|p| p.file_name().unwrap().to_str().unwrap()));
+        let expected: Vec<_> = before.into_iter().filter(|f| !removed.contains(&f.as_str())).collect();
+        assert_eq!(ls(), expected);
+        assert!(dir.join("probe-custom/empty.foz").exists());
+        assert!(target.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
