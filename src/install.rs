@@ -277,9 +277,21 @@ fn installed_record(conf: &[u8], bin: &Path) -> Option<Record> {
     (conf_text(bin, &r) == text).then_some(r)
 }
 
+/// Refuses a path install would write into the environment.d or override file unless it is
+/// UTF-8 and free of characters either format expands or escapes, so the value written is
+/// the path itself.
+fn plain_path(path: &Path) -> Result<(), String> {
+    match path.to_str() {
+        Some(s) if !s.chars().any(|c| c.is_control() || matches!(c, '\\' | '$' | '"' | '\'')) => Ok(()),
+        _ => Err(format!("{}: unsupported characters in the path; not installing.", path.display())),
+    }
+}
+
 /// Install's steps. Each binary is recorded right after it is placed, so a run that stops
 /// halfway leaves a record of what is on disk.
 fn install_actions(p: &Paths, flatpak: bool, exe: &Path) -> Result<Vec<Action>, String> {
+    let written = if flatpak { &[&p.bin, &p.flatpak_bin, &p.flatpak_user][..] } else { &[&p.bin] };
+    written.iter().try_for_each(|w| plain_path(w))?;
     let digest = file_digest(exe).ok_or(format!("cannot read {}", exe.display()))?;
     let old = match read_regular(&p.conf, 64 << 10) {
         Ok(c) => Some(installed_record(&c, &p.bin).ok_or(format!(
@@ -627,6 +639,23 @@ mod tests {
         let steps = uninstall_actions(&p, true).unwrap();
         assert!(steps.iter().all(|a| !matches!(a, Action::Remove(b) if b == &p.flatpak_bin)));
         assert!(steps.iter().any(|a| matches!(a, Action::Remove(b) if b == &p.bin)));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn paths_written_into_config_must_be_plain() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp_dir("plain");
+        let exe = dir.join("v1");
+        std::fs::write(&exe, b"v1").unwrap();
+        // Flatpak writes a backslash as `\\` and environment.d expands `$`; a non-UTF-8 HOME
+        // would be written as U+FFFD.
+        for name in [&b"ho\\me"[..], b"h$me", b"h\xffme"] {
+            let p = test_paths(&dir.join(std::ffi::OsStr::from_bytes(name)));
+            assert!(install_actions(&p, false, &exe).is_err(), "{}", p.home.display());
+            assert!(install_actions(&p, true, &exe).is_err());
+        }
+        assert!(install_actions(&test_paths(&dir.join("plain home")), true, &exe).is_ok());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
