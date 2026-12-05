@@ -330,10 +330,10 @@ fn decide(original: &OsStr, as_limit: u64, args: &[OsString]) -> Result<Decision
         Err(why) => return pass(&why),
     };
     let mask = whitelist_mask(&my_apps);
+    // Progress is read under the lock, so concurrent planners decide in the order they record.
+    let state = State::lock(&cache, &base, &uuid, crowd_db.id)?;
     let done = plan::replayed(&base, &uuid).map_err(|e| format!("replayer cache: {e}"))?;
     let (p1, p2) = plan::pending(&tiers, crowd, &done);
-
-    let state = State::lock(&cache, &base, &uuid, crowd_db.id)?;
     let prev = match state.read() {
         Ok(prev) => prev,
         Err(()) => {
@@ -662,6 +662,11 @@ mod tests {
         assert_eq!(step_with(&cache, "/rc/c", "aaaa", 1, (0, 0), 900), Some(3));
         assert_eq!(step_with(&cache, "/rc/c", "aaaa", 1, (0, 0), 900), Some(3));
         assert_eq!(step_with(&cache, "/rc/c", "aaaa", 1, (600, 300), 0), Some(1));
+        // A count that drops by one every other run (a shard key coming and going) never
+        // restarts: three strikes per tier, then stock replay for good.
+        let seen: Vec<u8> = (0..20).map(|n| step_with(&cache, "/rc/alt", "aaaa", 1, (10, 5), 5000 - n % 2).unwrap()).collect();
+        assert_eq!(seen[..6], [1, 1, 1, 2, 2, 2]);
+        assert!(seen[6..].iter().all(|&t| t == 3), "{seen:?}");
         // A record from before the count was kept still reads.
         let path = cache.join(format!("state-{:016x}", plan::fnv(b"/rc/c\0aaaa")));
         let old = std::fs::read_to_string(&path).unwrap().replace(" 1 0\n", " 1\n");

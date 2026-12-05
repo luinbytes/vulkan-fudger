@@ -404,10 +404,11 @@ pub const ISSUE_CAP: u32 = 8;
 /// tier. Escalates when at most 1% of the issued tier is left (pipelines that fail or are
 /// skipped are never recorded as replayed, so a finished tier keeps a few leftovers), after
 /// `STRIKES` invocations without progress, or after `ISSUE_CAP` issues of the same tier, so
-/// nothing can pin us below `max`. A replayer cache holding fewer pipelines (`replayed`)
-/// than when the last tier was issued has been cleared, so the choice starts afresh.
+/// nothing can pin us below `max`. Only after stock replay was reached does a replayer cache
+/// that lost at least 99% of its pipelines (`replayed`) count as cleared and start afresh:
+/// smaller drops (shards appearing and being merged) never reset the escalation.
 pub fn choose_tier(p1: u64, p2: u64, replayed: u64, prev: Option<Issued>, max: u8) -> Issued {
-    let prev = prev.filter(|s| replayed >= s.replayed);
+    let prev = prev.filter(|s| s.tier < 3 || s.replayed == 0 || replayed * 100 > s.replayed);
     let upto = |k: u8| if k <= 1 { p1 } else { p1 + p2 };
     let lowest = if p1 > 0 { 1 } else if p2 > 0 { 2 } else { 3 };
     let (mut tier, mut strikes) = match prev {
@@ -548,6 +549,38 @@ mod tests {
         // At the cap tier it stays.
         let s = choose_tier(20, 5, 0, Some(Issued { tier: 1, pending: 10, strikes: 0, count: ISSUE_CAP, replayed: 0 }), 1);
         assert_eq!(s.tier, 1);
+    }
+
+    #[test]
+    fn replayed_count_drops_keep_the_budget() {
+        // A numbered replayer-cache shard gaining and losing one unrelated key: the count drops
+        // every other run, with pending work flat or moving back and forth.
+        let flat: fn(u64) -> u64 = |_| 10;
+        let wobbly: fn(u64) -> u64 = |n| if n % 2 == 0 { 20 } else { 10 };
+        for pending in [flat, wobbly] {
+            let mut prev = None;
+            let mut tiers = vec![];
+            for n in 0..40 {
+                let s = choose_tier(pending(n), 5, 5000 - n % 2, prev, 3);
+                tiers.push(s.tier);
+                prev = Some(s);
+            }
+            let issued = tiers.iter().filter(|&&t| t < 3).count();
+            assert!(issued <= 2 * ISSUE_CAP as usize, "{tiers:?}");
+            assert!(tiers[issued..].iter().all(|&t| t == 3), "stock from then on: {tiers:?}");
+        }
+        // Before stock replay was reached, even a drop to nothing keeps the budget.
+        let capped = Some(Issued { tier: 1, pending: 10, strikes: 0, count: ISSUE_CAP, replayed: 5000 });
+        assert_eq!(choose_tier(20, 5, 0, capped, 3).tier, 2);
+        // Cleared after stock replay: tier 1 again, then on from there.
+        let done = Some(Issued { tier: 3, pending: 0, strikes: 0, count: 1, replayed: 5000 });
+        assert_eq!(choose_tier(600, 300, 4999, done, 3).tier, 3);
+        let s = choose_tier(600, 300, 0, done, 3);
+        assert_eq!((s.tier, s.count), (1, 1));
+        assert_eq!(choose_tier(500, 300, 100, Some(s), 3).count, 2);
+        // A replayer cache that never records anything does not restart.
+        let empty = Some(Issued { tier: 3, pending: 15, strikes: 0, count: 1, replayed: 0 });
+        assert_eq!(choose_tier(10, 5, 0, empty, 3).tier, 3);
     }
 
     #[test]
