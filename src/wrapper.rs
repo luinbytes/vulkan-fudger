@@ -259,6 +259,28 @@ fn log_line(line: &str) {
     }
 }
 
+fn hex16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn hex_name(name: &str, prefix: &str, suffix: &str) -> bool {
+    name.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)).is_some_and(hex16)
+}
+
+fn prunable_file(name: &str) -> bool {
+    if hex_name(name, "whitelist-", ".foz") {
+        return true;
+    }
+    // create_temp appends this suffix to the exact cache file it is publishing.
+    let Some((base, nonce)) = name.rsplit_once(".tmp.") else { return false };
+    hex16(nonce)
+        && (hex_name(base, "whitelist-", ".foz")
+            || hex_name(base, "state-", "")
+            || hex_name(base, "db-", ".bin")
+            || hex_name(base, "deps-", "-1.bin")
+            || hex_name(base, "deps-", "-2.bin"))
+}
+
 /// Deletes our own whitelists, temporary files and probe directories in `cache` last
 /// modified more than `PRUNE_AGE` before `now`, except `keep`. Symlinks and anything else
 /// are left alone.
@@ -273,9 +295,9 @@ fn prune(cache: &Path, keep: Option<&Path>, now: SystemTime) {
         if !old || keep == Some(path.as_path()) {
             continue;
         }
-        if m.is_file() && ((name.starts_with("whitelist-") && name.ends_with(".foz")) || name.contains(".tmp.")) {
+        if m.is_file() && prunable_file(name) {
             let _ = std::fs::remove_file(&path);
-        } else if m.is_dir() && name.starts_with("probe-") {
+        } else if m.is_dir() && hex_name(name, "probe-", "") {
             for f in PROBE_FILES {
                 if std::fs::symlink_metadata(path.join(f)).is_ok_and(|m| m.is_file()) {
                     let _ = std::fs::remove_file(path.join(f));
@@ -710,17 +732,34 @@ mod tests {
     #[test]
     fn prune_removes_only_our_old_files() {
         let dir = temp_dir("prune");
-        for f in ["whitelist-1.foz", "whitelist-2.foz", "whitelist-3.foz", "state-1", "db-1.bin", "log", "x.tmp.abc", "other.foz"] {
+        let data = foz::whitelist_bytes([(6, 1)]);
+        let old_whitelist = format!("whitelist-{:016x}.foz", plan::fnv(&data));
+        publish(&dir.join(&old_whitelist), &data).unwrap();
+        let temps = [
+            old_whitelist.as_str(), "state-0000000000000001", "db-0000000000000001.bin",
+            "deps-0000000000000001-1.bin", "deps-0000000000000001-2.bin",
+        ].map(|base| crate::create_temp(&dir.join(base)).unwrap().0);
+        let keep = dir.join("whitelist-0000000000000002.foz");
+        std::fs::write(&keep, "x").unwrap();
+        for f in [
+            "measurements.tmp.csv", "measurements.tmp.0123456789abcdef", "whitelist-beamng-custom.foz",
+            "whitelist-0123456789ABCDEF.foz", "whitelist-0000000000000001.foz.tmp.short", "state-1", "db-1.bin", "log", "other.foz",
+            "deps-0000000000000001-3.bin.tmp.0123456789abcdef",
+        ] {
             std::fs::write(dir.join(f), "x").unwrap();
         }
-        std::fs::create_dir(dir.join("probe-1")).unwrap();
-        std::fs::write(dir.join("probe-1/empty.foz"), "x").unwrap();
-        std::fs::create_dir(dir.join("probe-2")).unwrap();
-        std::fs::write(dir.join("probe-2/mine"), "x").unwrap();
+        let old_probe = format!("probe-{}", random_hex().unwrap());
+        std::fs::create_dir(dir.join(&old_probe)).unwrap();
+        std::fs::write(dir.join(&old_probe).join("empty.foz"), "x").unwrap();
+        std::fs::create_dir(dir.join("probe-0000000000000002")).unwrap();
+        std::fs::write(dir.join("probe-0000000000000002/mine"), "x").unwrap();
+        std::fs::create_dir(dir.join("probe-custom")).unwrap();
+        std::fs::write(dir.join("probe-custom/empty.foz"), "x").unwrap();
         std::fs::create_dir(dir.join("target")).unwrap();
-        std::fs::write(dir.join("target/whitelist-9.foz"), "x").unwrap();
-        std::os::unix::fs::symlink(dir.join("target/whitelist-9.foz"), dir.join("whitelist-9.foz")).unwrap();
-        std::os::unix::fs::symlink(dir.join("target"), dir.join("probe-3")).unwrap();
+        let target = dir.join("target/whitelist-0000000000000009.foz");
+        std::fs::write(&target, "x").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(target.file_name().unwrap())).unwrap();
+        std::os::unix::fs::symlink(dir.join("target"), dir.join("probe-0000000000000003")).unwrap();
         let ls = || {
             let mut v: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
             v.sort();
@@ -732,12 +771,13 @@ mod tests {
         assert_eq!(ls(), before);
         // Eight days on: our whitelists, temp files and probe dirs go, except the one issued
         // now, a probe dir with foreign content, symlinks and everything else.
-        prune(&dir, Some(&dir.join("whitelist-2.foz")), SystemTime::now() + Duration::from_secs(8 * 24 * 3600));
-        assert_eq!(
-            ls(),
-            ["db-1.bin", "log", "other.foz", "probe-2", "probe-3", "state-1", "target", "whitelist-2.foz", "whitelist-9.foz"]
-        );
-        assert!(dir.join("target/whitelist-9.foz").exists());
+        prune(&dir, Some(&keep), SystemTime::now() + Duration::from_secs(8 * 24 * 3600));
+        let mut removed = vec![old_whitelist.as_str(), old_probe.as_str()];
+        removed.extend(temps.iter().map(|p| p.file_name().unwrap().to_str().unwrap()));
+        let expected: Vec<_> = before.into_iter().filter(|f| !removed.contains(&f.as_str())).collect();
+        assert_eq!(ls(), expected);
+        assert!(dir.join("probe-custom/empty.foz").exists());
+        assert!(target.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
