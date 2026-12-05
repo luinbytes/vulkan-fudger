@@ -279,9 +279,13 @@ fn plan_cmd(args: &[String]) -> Result<(), String> {
     // The same application infos and mask as wrapper mode.
     let replayed: Vec<&plan::Summary> = dbs[a.locals.len()..].iter().map(|d| &d.summary).collect();
     let apps = plan::whitelist_apps(&t, &replayed)?;
+    let selected: Vec<foz::Key> = t.upto(a.tier).collect();
+    if !plan::any_replayable(&selected, &replayed) {
+        return Err(format!("no tier-{} pipeline is in the replayed databases; nothing written", a.tier));
+    }
     let deps = dependencies(&a, &dbs, &t, a.tier, &cache)?;
-    let n = t.upto(a.tier).count();
-    let keys = apps.iter().map(|&app| (foz::TAG_APPINFO, app)).chain(t.upto(a.tier)).chain(deps.added.iter().copied());
+    let n = selected.len();
+    let keys = apps.iter().map(|&app| (foz::TAG_APPINFO, app)).chain(selected).chain(deps.added.iter().copied());
     foz::write_whitelist(Path::new(&out), keys).map_err(|e| format!("{out}: {e}"))?;
     println!(
         "wrote {out}: tier {} whitelist, {} application infos, {n} pipelines and {} parent pipelines",

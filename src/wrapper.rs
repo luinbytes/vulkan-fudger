@@ -362,7 +362,7 @@ fn decide(original: &OsStr, as_limit: u64, args: &[OsString]) -> Result<Decision
     }
     let selected: Vec<Key> = tiers.upto(issued.tier).collect();
     // A whitelist of application info alone replays nothing and reports success.
-    if !selected.iter().any(|&k| crowd.offset(k).is_some()) {
+    if !plan::any_replayable(&selected, &[crowd]) {
         return pass(&format!("no tier-{} pipeline is in the crowd database; {line}", issued.tier));
     }
     let deps = plan::dependencies(crowd_db, &selected, issued.tier, &cache, start + DEPS_BUDGET)

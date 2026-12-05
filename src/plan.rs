@@ -372,6 +372,12 @@ pub fn whitelist_apps(t: &Tiers, dbs: &[&Summary]) -> Result<Vec<u64>, String> {
     Ok(apps)
 }
 
+/// Whether a whitelist of `selected` replays anything from `dbs`: one listing only
+/// application infos and pipelines they lack replays nothing and reports success.
+pub fn any_replayable(selected: &[Key], dbs: &[&Summary]) -> bool {
+    selected.iter().any(|&k| dbs.iter().any(|s| s.offset(k).is_some()))
+}
+
 /// Work not yet replayed in tiers 1 and 2. Tier 1 includes the personal pipelines a
 /// whitelist can replay (those in the crowd database), since both whitelists list them.
 pub fn pending(t: &Tiers, crowd: &Summary, done: &HashSet<Key>) -> (u64, u64) {
@@ -499,6 +505,9 @@ mod tests {
         // A pipeline only the local capture has waits for tier 3 and never holds tier 1.
         let done = HashSet::from([(6, 1), (6, 2)]);
         assert_eq!(pending(&t, &crowd, &done), (0, 1));
+        // A selection of local-only pipelines replays nothing.
+        assert!(!any_replayable(&[(6, 9)], &[&crowd]));
+        assert!(any_replayable(&[(6, 9), (6, 3)], &[&stranger, &crowd]));
     }
 
     #[test]
