@@ -178,6 +178,11 @@ fn read_decision(child: &mut Child, deadline: Instant) -> Option<Vec<u8>> {
     None
 }
 
+/// The mask for a whitelist that lists `apps` (application infos) besides pipelines.
+pub fn whitelist_mask(apps: &[u64]) -> &'static str {
+    if apps.is_empty() { MASK_PIPELINES } else { MASK_APPINFO_AND_PIPELINES }
+}
+
 fn encode_decision(mask: &str, whitelist: &str) -> String {
     format!("W {mask} {whitelist}\n")
 }
@@ -320,13 +325,11 @@ fn decide(original: &OsStr, as_limit: u64, args: &[OsString]) -> Result<Decision
     if !tiers.has_links {
         return pass("no application links in databases");
     }
-    // fossilize_replay creates its device from the first application info it replays. Keep
-    // it this machine's by whitelisting only our application infos.
-    let my_apps: Vec<u64> = tiers.mine.iter().copied().filter(|a| crowd.apps.binary_search(a).is_ok()).collect();
-    if !tiers.mine.is_empty() && my_apps.is_empty() {
-        return pass("no local application info in the crowd database");
-    }
-    let mask = if my_apps.is_empty() { MASK_PIPELINES } else { MASK_APPINFO_AND_PIPELINES };
+    let my_apps = match plan::whitelist_apps(&tiers, &[crowd]) {
+        Ok(apps) => apps,
+        Err(why) => return pass(&why),
+    };
+    let mask = whitelist_mask(&my_apps);
     let done = plan::replayed(&base, &uuid).map_err(|e| format!("replayer cache: {e}"))?;
     let (p1, p2) = plan::pending(&tiers, crowd, &done);
 

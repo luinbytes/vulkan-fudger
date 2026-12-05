@@ -270,10 +270,19 @@ fn plan_cmd(args: &[String]) -> Result<(), String> {
     if !t.has_links {
         return Err("databases contain no application links; nothing to prioritise".into());
     }
+    // The same application infos and mask as wrapper mode.
+    let replayed: Vec<&plan::Summary> = dbs[a.locals.len()..].iter().map(|d| &d.summary).collect();
+    let apps = plan::whitelist_apps(&t, &replayed)?;
     let deps = dependencies(&a, &dbs, &t, a.tier, &cache)?;
     let n = t.upto(a.tier).count();
-    foz::write_whitelist(Path::new(&out), t.upto(a.tier).chain(deps.added.iter().copied())).map_err(|e| format!("{out}: {e}"))?;
-    println!("wrote {out}: tier {} whitelist, {n} pipelines and {} parent pipelines", a.tier, deps.added.len());
-    println!("use: fossilize_replay ... --on-disk-replay-whitelist {out} --on-disk-replay-whitelist-mask 2c0");
+    let keys = apps.iter().map(|&app| (foz::TAG_APPINFO, app)).chain(t.upto(a.tier)).chain(deps.added.iter().copied());
+    foz::write_whitelist(Path::new(&out), keys).map_err(|e| format!("{out}: {e}"))?;
+    println!(
+        "wrote {out}: tier {} whitelist, {} application infos, {n} pipelines and {} parent pipelines",
+        a.tier,
+        apps.len(),
+        deps.added.len()
+    );
+    println!("use: fossilize_replay ... --on-disk-replay-whitelist {out} --on-disk-replay-whitelist-mask {}", wrapper::whitelist_mask(&apps));
     Ok(())
 }

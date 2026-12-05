@@ -361,6 +361,17 @@ pub fn replayed(base: &str, uuid: &str) -> io::Result<HashSet<Key>> {
     Ok(done)
 }
 
+/// The application infos a whitelist lists: this machine's (`t.mine`) found in the replayed
+/// databases, since fossilize_replay creates its device from the first one it replays. An
+/// error when there are local ones but none of them is there.
+pub fn whitelist_apps(t: &Tiers, dbs: &[&Summary]) -> Result<Vec<u64>, String> {
+    let apps: Vec<u64> = t.mine.iter().copied().filter(|a| dbs.iter().any(|s| s.apps.binary_search(a).is_ok())).collect();
+    if !t.mine.is_empty() && apps.is_empty() {
+        return Err("no local application info in the crowd database".into());
+    }
+    Ok(apps)
+}
+
 /// Work not yet replayed in tiers 1 and 2. Tier 1 includes the personal pipelines a
 /// whitelist can replay (those in the crowd database), since both whitelists list them.
 pub fn pending(t: &Tiers, crowd: &Summary, done: &HashSet<Key>) -> (u64, u64) {
@@ -475,6 +486,11 @@ mod tests {
         let crowd = summary(&[me, a], &[(6, 1), (6, 2), (6, 3)], &[((6, 1), me), ((6, 2), me), ((6, 2), a), ((6, 3), me)]);
         let t = compute_tiers(&[&local], &[&crowd]);
         assert_eq!((t.t1.as_slice(), t.t2.as_slice()), (&[(6, 2)][..], &[(6, 3)][..]));
+        // Whitelisted application infos: mine that the crowd has; none without a local capture.
+        assert_eq!(whitelist_apps(&t, &[&crowd]), Ok(vec![me]));
+        assert_eq!(whitelist_apps(&compute_tiers(&[], &[&crowd]), &[&crowd]), Ok(vec![]));
+        let stranger = summary(&[a], &[(6, 2)], &[((6, 2), a)]);
+        assert!(whitelist_apps(&t, &[&stranger]).is_err());
         // Tier 1 replayed but a personal pipeline is not: still tier 1, not the whole bucket.
         let done = HashSet::from([(6, 2)]);
         assert_eq!(pending(&t, &crowd, &done), (1, 1));
