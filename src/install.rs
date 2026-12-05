@@ -180,7 +180,9 @@ fn conf_text(bin: &Path, digest: &str) -> String {
 fn installed_digest(conf: &[u8], bin: &Path) -> Option<String> {
     let text = std::str::from_utf8(conf).ok()?;
     let digest = text.strip_prefix("# installed by vulkan-fudger, binary ")?.split_once('\n')?.0;
-    (conf_text(bin, digest) == text).then(|| digest.into())
+    let (len, hash) = digest.split_once('-')?;
+    let canonical = format!("{}-{:016x}", len.parse::<usize>().ok()?, u64::from_str_radix(hash, 16).ok()?);
+    (canonical == digest && conf_text(bin, digest) == text).then(|| digest.into())
 }
 
 /// Refuses a path install would write into the environment.d file unless it is UTF-8 and
@@ -215,19 +217,22 @@ fn install_actions(p: &Paths, exe: &Path) -> Result<Vec<Action>, String> {
     Ok(actions)
 }
 
-/// Uninstall's steps: the environment.d file only if it holds exactly what install wrote,
-/// and only after it the binary, if it is the one install recorded, byte for byte, so no hook
-/// outlives its binary.
-fn uninstall_actions(p: &Paths) -> Vec<Action> {
+/// Uninstall's steps: the environment.d file, and only after it the binary if it is the one
+/// install recorded, byte for byte, so no hook outlives its binary. Changes nothing unless
+/// the environment.d file is absent or exactly what install writes.
+fn uninstall_actions(p: &Paths) -> Result<Vec<Action>, String> {
     let mut actions = vec![];
-    let conf = read_regular(&p.conf, 64 << 10);
-    let recorded = conf.as_ref().ok().and_then(|c| installed_digest(c, &p.bin));
-    match (&recorded, &conf) {
-        (Some(_), _) => actions.push(Action::Remove(p.conf.clone())),
-        (None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-        (None, _) => {
-            println!("leaving {}: it is not what install writes; remove {WRAPPER_ENV} from it yourself", p.conf.display())
-        }
+    let recorded = match read_regular(&p.conf, 64 << 10) {
+        Ok(c) => Some(installed_digest(&c, &p.bin).ok_or(format!(
+            "{} is not exactly what install writes, so it was edited; changing nothing. Remove {WRAPPER_ENV} from it yourself, and {} if you no longer need it.",
+            p.conf.display(),
+            p.bin.display()
+        ))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", p.conf.display())),
+    };
+    if recorded.is_some() {
+        actions.push(Action::Remove(p.conf.clone()));
     }
     if p.bin.exists() {
         if recorded.is_some() && file_digest(&p.bin) == recorded {
@@ -236,7 +241,7 @@ fn uninstall_actions(p: &Paths) -> Vec<Action> {
             println!("leaving {}: it is not the binary install recorded; remove it yourself", p.bin.display());
         }
     }
-    actions
+    Ok(actions)
 }
 
 /// Prints `actions` and, unless `dry_run`, applies them in order. A failure undoes the binary
@@ -266,7 +271,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
     let actions = if cmd == "install" {
         install_actions(&p, &std::env::current_exe().map_err(|e| e.to_string())?)?
     } else {
-        uninstall_actions(&p)
+        uninstall_actions(&p)?
     };
     if actions.is_empty() {
         println!("nothing to {cmd}");
@@ -342,7 +347,11 @@ mod tests {
     fn record_round_trip() {
         let bin = Path::new("/h/.local/bin/vulkan-fudger");
         let d = digest(b"v1");
-        assert_eq!(installed_digest(conf_text(bin, &d).as_bytes(), bin), Some(d));
+        assert_eq!(installed_digest(conf_text(bin, &d).as_bytes(), bin), Some(d.clone()));
+        // Anything else on the record line was added by someone else.
+        for edited in [format!("{d} keep me"), d.to_uppercase(), format!("0{d}"), String::new()] {
+            assert_eq!(installed_digest(conf_text(bin, &edited).as_bytes(), bin), None, "{edited:?}");
+        }
         let old = format!("# installed by vulkan-fudger, binary 1-a\n{WRAPPER_ENV}={}\n", bin.display());
         for other in [format!("{old}OTHER=1\n"), format!("{WRAPPER_ENV}={}\n", bin.display())] {
             assert_eq!(installed_digest(other.as_bytes(), bin), None);
@@ -388,7 +397,7 @@ mod tests {
         apply(&install_actions(&p, &v2).unwrap()).unwrap();
         assert_eq!(installed_digest(&std::fs::read(&p.conf).unwrap(), &p.bin), Some(digest(b"v2")));
         assert!(install_actions(&p, &v2).unwrap().is_empty());
-        apply(&uninstall_actions(&p)).unwrap();
+        apply(&uninstall_actions(&p).unwrap()).unwrap();
         assert!(!p.bin.exists() && !p.conf.exists());
         // An identical binary nobody recorded is refused, and the environment.d file only
         // replaced when it is ours.
@@ -435,10 +444,15 @@ mod tests {
         execute(&install_actions(&p, &v1).unwrap(), false).unwrap();
         let envd = p.conf.parent().unwrap();
         std::fs::set_permissions(envd, std::fs::Permissions::from_mode(0o555)).unwrap();
-        assert!(execute(&uninstall_actions(&p), false).is_err());
+        assert!(execute(&uninstall_actions(&p).unwrap(), false).is_err());
         std::fs::set_permissions(envd, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(p.conf.exists() && p.bin.exists(), "the hook still has its binary");
-        execute(&uninstall_actions(&p), false).unwrap();
+        // An edited record: nothing is removed.
+        let conf = std::fs::read_to_string(&p.conf).unwrap();
+        std::fs::write(&p.conf, conf.replacen('\n', " keep me\n", 1)).unwrap();
+        assert!(uninstall_actions(&p).is_err());
+        std::fs::write(&p.conf, conf).unwrap();
+        execute(&uninstall_actions(&p).unwrap(), false).unwrap();
         assert!(!p.conf.exists() && !p.bin.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -458,7 +472,7 @@ mod tests {
         let exe = dir.join("v1");
         std::fs::write(&exe, b"v1").unwrap();
         apply(&install_actions(&p, &exe).unwrap()).unwrap();
-        apply(&uninstall_actions(&p)).unwrap();
+        apply(&uninstall_actions(&p).unwrap()).unwrap();
         assert_eq!(std::fs::read_dir(&p.flatpak_app).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
