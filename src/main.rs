@@ -120,6 +120,15 @@ pub fn write_atomic(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>)
     result
 }
 
+/// Writes `path` via a fresh temporary file in the same directory and a hard link, failing
+/// if `path` already exists.
+pub fn create_new(path: &Path, fill: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let (tmp, mut f) = create_temp(path)?;
+    let result = fill(&mut f).and_then(|_| std::fs::hard_link(&tmp, path));
+    let _ = std::fs::remove_file(&tmp);
+    result
+}
+
 /// Makes `data` visible at `path` without ever replacing an existing file. Succeeds if
 /// `path` already holds exactly `data`.
 pub fn publish(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -132,10 +141,7 @@ pub fn publish(path: &Path, data: &[u8]) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         r => return r,
     }
-    let (tmp, mut f) = create_temp(path)?;
-    let result = f.write_all(data).and_then(|_| std::fs::hard_link(&tmp, path));
-    let _ = std::fs::remove_file(&tmp);
-    match result {
+    match create_new(path, |f| f.write_all(data)) {
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists => same(),
         r => r,
     }

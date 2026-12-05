@@ -1,6 +1,6 @@
 //! install / uninstall / status of the FOSSILIZE_REPLAY_WRAPPER hook.
 
-use crate::{WRAPPER_ENV, open_regular, read_regular, write_atomic};
+use crate::{WRAPPER_ENV, create_new, open_regular, read_regular, write_atomic};
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -102,21 +102,26 @@ fn file_digest(path: &Path) -> Option<String> {
     read_regular(path, 256 << 20).ok().map(|d| digest(&d))
 }
 
-/// Install replaces `dest` only when it is absent, already the binary being installed
-/// (`digest`), or the binary a previous install recorded.
-fn may_replace(dest: &Path, digest: &str, recorded: Option<&str>) -> Result<(), String> {
+/// How install places the binary at `dest`: `None` when it already holds the binary being
+/// installed, `Some(false)` to create it, `Some(true)` to replace it. Only a destination
+/// install `recorded` is replaced, and only while it holds the recorded binary or the one
+/// being installed (a run that stopped before updating the record).
+fn placement(dest: &Path, digest: &str, recorded: Option<&str>) -> Result<Option<bool>, String> {
     if dest.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        return Ok(());
+        return Ok(Some(false));
     }
-    match file_digest(dest) {
-        Some(d) if d == digest || Some(d.as_str()) == recorded => Ok(()),
+    match (recorded, file_digest(dest)) {
+        (Some(_), Some(d)) if d == digest => Ok(None),
+        (Some(r), Some(d)) if d == r => Ok(Some(true)),
         _ => Err(format!("{} already exists and is not a binary install recorded; not replacing it. Move it away, then rerun.", dest.display())),
     }
 }
 
+/// `Copy` and `Write` replace the destination when the flag is set, and otherwise create it,
+/// failing if it appeared since it was checked.
 enum Action {
-    Copy(PathBuf, PathBuf),
-    Write(PathBuf, String),
+    Copy(PathBuf, PathBuf, bool),
+    Write(PathBuf, String, bool),
     Remove(PathBuf),
     Run(Vec<String>),
 }
@@ -124,8 +129,8 @@ enum Action {
 impl Action {
     fn describe(&self) -> String {
         match self {
-            Action::Copy(from, to) => format!("copy {} -> {}", from.display(), to.display()),
-            Action::Write(p, c) => format!("write {}: {}", p.display(), c.trim_end().replace('\n', " / ")),
+            Action::Copy(from, to, _) => format!("copy {} -> {}", from.display(), to.display()),
+            Action::Write(p, c, _) => format!("write {}: {}", p.display(), c.trim_end().replace('\n', " / ")),
             Action::Remove(p) => format!("remove {}", p.display()),
             Action::Run(argv) => format!("run {}", argv.join(" ")),
         }
@@ -134,17 +139,19 @@ impl Action {
     fn apply(&self) -> Result<(), String> {
         let mkparent = |p: &Path| std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string());
         let res = match self {
-            Action::Copy(from, to) => {
+            Action::Copy(from, to, replace) => {
                 mkparent(to)?;
                 let data = std::fs::read(from).map_err(|e| e.to_string())?;
-                write_atomic(to, |f| {
+                let fill = |f: &mut std::fs::File| {
                     std::io::Write::write_all(f, &data)?;
                     f.set_permissions(std::fs::Permissions::from_mode(0o755))
-                })
+                };
+                if *replace { write_atomic(to, fill) } else { create_new(to, fill) }
             }
-            Action::Write(p, c) => {
+            Action::Write(p, c, replace) => {
                 mkparent(p)?;
-                write_atomic(p, |f| std::io::Write::write_all(f, c.as_bytes()))
+                let fill = |f: &mut std::fs::File| std::io::Write::write_all(f, c.as_bytes());
+                if *replace { write_atomic(p, fill) } else { create_new(p, fill) }
             }
             Action::Remove(p) => std::fs::remove_file(p),
             Action::Run(argv) => match Command::new(&argv[0]).args(&argv[1..]).status() {
@@ -203,38 +210,117 @@ fn override_removal(p: &Paths) -> Result<Option<Action>, String> {
     match override_entry(&text) {
         Some((i, v)) if Path::new(v) == p.flatpak_bin => {
             let rest: String = text.lines().enumerate().filter(|&(j, _)| j != i).map(|(_, l)| format!("{l}\n")).collect();
-            Ok(Some(Action::Write(p.flatpak_override.clone(), rest)))
+            Ok(Some(Action::Write(p.flatpak_override.clone(), rest, true)))
         }
         _ => Ok(None),
     }
 }
 
-/// The environment.d file install writes: the installed binary's digest, then the hook.
-fn conf_text(bin: &Path, digest: &str) -> String {
-    format!("# installed by vulkan-fudger, binary {digest}\n{WRAPPER_ENV}={}\n", bin.display())
+/// The binaries install placed, by digest. Records written before the Flatpak copy had its
+/// own entry cover the native binary only.
+#[derive(Debug, Clone, PartialEq)]
+struct Record {
+    bin: String,
+    flatpak: Option<String>,
 }
 
-/// The recorded binary digest, if `conf` holds exactly what install writes.
-fn installed_digest(conf: &[u8], bin: &Path) -> Option<String> {
+/// The environment.d file install writes: the record, then the hook.
+fn conf_text(bin: &Path, r: &Record) -> String {
+    let flatpak = r.flatpak.as_ref().map(|d| format!(", flatpak copy {d}")).unwrap_or_default();
+    format!("# installed by vulkan-fudger, binary {}{flatpak}\n{WRAPPER_ENV}={}\n", r.bin, bin.display())
+}
+
+/// The record in `conf`, if `conf` holds exactly what install writes.
+fn installed_record(conf: &[u8], bin: &Path) -> Option<Record> {
     let text = std::str::from_utf8(conf).ok()?;
-    let digest = text.strip_prefix("# installed by vulkan-fudger, binary ")?.split_once('\n')?.0;
-    (conf_text(bin, digest) == text).then(|| digest.into())
+    let head = text.strip_prefix("# installed by vulkan-fudger, binary ")?.split_once('\n')?.0;
+    let r = match head.split_once(", flatpak copy ") {
+        Some((bin, flatpak)) => Record { bin: bin.into(), flatpak: Some(flatpak.into()) },
+        None => Record { bin: head.into(), flatpak: None },
+    };
+    (conf_text(bin, &r) == text).then_some(r)
 }
 
-/// What install does with the environment.d file: write it when absent or ours, never
-/// replace other content.
-fn conf_install(conf: &Path, bin: &Path, digest: &str) -> Result<Option<Action>, String> {
-    let text = conf_text(bin, digest);
-    match read_regular(conf, 64 << 10) {
-        Ok(c) if c == text.as_bytes() => Ok(None),
-        Ok(c) if installed_digest(&c, bin).is_some() => Ok(Some(Action::Write(conf.into(), text))),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(Action::Write(conf.into(), text))),
-        _ => Err(format!(
+/// Install's steps. Each binary is recorded right after it is placed, so a run that stops
+/// halfway leaves a record of what is on disk.
+fn install_actions(p: &Paths, flatpak: bool, exe: &Path) -> Result<Vec<Action>, String> {
+    let digest = file_digest(exe).ok_or(format!("cannot read {}", exe.display()))?;
+    let old = match read_regular(&p.conf, 64 << 10) {
+        Ok(c) => Some(installed_record(&c, &p.bin).ok_or(format!(
             "{} already exists with other content; not replacing it. Remove it or add `{WRAPPER_ENV}={}` to it yourself, then rerun.",
-            conf.display(),
-            bin.display()
-        )),
+            p.conf.display(),
+            p.bin.display()
+        ))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", p.conf.display())),
+    };
+    if flatpak {
+        // Never take over a wrapper someone else configured.
+        if let Some(v) = flatpak_override_value(p)?.filter(|v| Path::new(v) != p.flatpak_bin) {
+            return Err(format!("Flatpak Steam already has the override {WRAPPER_ENV}={v}; not replacing it."));
+        }
     }
+    let old_flatpak = old.as_ref().and_then(|r| r.flatpak.clone());
+    let native = placement(&p.bin, &digest, old.as_ref().map(|r| r.bin.as_str()))?;
+    let copy = if flatpak { Some(placement(&p.flatpak_bin, &digest, old_flatpak.as_deref())?) } else { None };
+    let mut actions = vec![];
+    let mut current = old;
+    let mut record = |r: Record, actions: &mut Vec<Action>| {
+        if current.as_ref() != Some(&r) {
+            actions.push(Action::Write(p.conf.clone(), conf_text(&p.bin, &r), current.is_some()));
+            current = Some(r);
+        }
+    };
+    if let Some(replace) = native {
+        actions.push(Action::Copy(exe.into(), p.bin.clone(), replace));
+    }
+    record(Record { bin: digest.clone(), flatpak: old_flatpak }, &mut actions);
+    if let Some(copy) = copy {
+        if let Some(replace) = copy {
+            actions.push(Action::Copy(exe.into(), p.flatpak_bin.clone(), replace));
+        }
+        record(Record { bin: digest.clone(), flatpak: Some(digest) }, &mut actions);
+        actions.push(Action::Run(override_command(p)));
+    }
+    Ok(actions)
+}
+
+/// Uninstall's steps: only the binaries install recorded, byte for byte, and the
+/// environment.d file only if it holds exactly what install wrote.
+fn uninstall_actions(p: &Paths, flatpak: bool) -> Result<Vec<Action>, String> {
+    let mut actions = vec![];
+    let conf = read_regular(&p.conf, 64 << 10);
+    let recorded = conf.as_ref().ok().and_then(|c| installed_record(c, &p.bin));
+    let mut bins = vec![(&p.bin, recorded.as_ref().map(|r| r.bin.clone()))];
+    if flatpak {
+        bins.push((&p.flatpak_bin, recorded.as_ref().and_then(|r| r.flatpak.clone())));
+    }
+    for (bin, digest) in bins {
+        if !bin.exists() {
+            continue;
+        }
+        if digest.is_some() && file_digest(bin) == digest {
+            actions.push(Action::Remove(bin.clone()));
+        } else {
+            println!("leaving {}: it is not the binary install recorded; remove it yourself", bin.display());
+        }
+    }
+    match (&recorded, &conf) {
+        (Some(_), _) => actions.push(Action::Remove(p.conf.clone())),
+        (None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        (None, _) => {
+            println!("leaving {}: it is not what install writes; remove {WRAPPER_ENV} from it yourself", p.conf.display())
+        }
+    }
+    // Only remove an override that points at our copy, and only that entry: `flatpak
+    // override --unset-env` would persist an instruction that also hides an inherited value.
+    if flatpak {
+        match override_removal(p) {
+            Ok(a) => actions.extend(a),
+            Err(e) => println!("leaving the Flatpak override: {e}"),
+        }
+    }
+    Ok(actions)
 }
 
 pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
@@ -252,61 +338,11 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
     let flatpak = flatpak
         || (cmd == "uninstall" && [&p.flatpak_bin, &p.flatpak_override].iter().any(|f| f.symlink_metadata().is_ok()));
     check_destinations(&p, flatpak)?;
-    let mut actions = vec![];
-    if cmd == "install" {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let digest = file_digest(&exe).ok_or(format!("cannot read {}", exe.display()))?;
-        let recorded = read_regular(&p.conf, 64 << 10).ok().and_then(|c| installed_digest(&c, &p.bin));
-        if flatpak {
-            // Never take over a wrapper someone else configured.
-            if let Some(v) = flatpak_override_value(&p)?.filter(|v| Path::new(v) != p.flatpak_bin) {
-                return Err(format!("Flatpak Steam already has the override {WRAPPER_ENV}={v}; not replacing it."));
-            }
-        }
-        if std::fs::canonicalize(&p.bin).ok() != Some(exe.clone()) {
-            may_replace(&p.bin, &digest, recorded.as_deref())?;
-            actions.push(Action::Copy(exe.clone(), p.bin.clone()));
-        }
-        actions.extend(conf_install(&p.conf, &p.bin, &digest)?);
-        if flatpak {
-            may_replace(&p.flatpak_bin, &digest, recorded.as_deref())?;
-            actions.push(Action::Copy(exe, p.flatpak_bin.clone()));
-            actions.push(Action::Run(override_command(&p)));
-        }
+    let actions = if cmd == "install" {
+        install_actions(&p, flatpak, &std::env::current_exe().map_err(|e| e.to_string())?)?
     } else {
-        let conf = read_regular(&p.conf, 64 << 10);
-        let recorded = conf.as_ref().ok().and_then(|c| installed_digest(c, &p.bin));
-        // Only the binaries install recorded, byte for byte.
-        let mut bins = vec![&p.bin];
-        if flatpak {
-            bins.push(&p.flatpak_bin);
-        }
-        for bin in bins {
-            if !bin.exists() {
-                continue;
-            }
-            if recorded.is_some() && file_digest(bin) == recorded {
-                actions.push(Action::Remove(bin.clone()));
-            } else {
-                println!("leaving {}: it is not the binary install recorded; remove it yourself", bin.display());
-            }
-        }
-        match (&recorded, &conf) {
-            (Some(_), _) => actions.push(Action::Remove(p.conf.clone())),
-            (None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
-            (None, _) => {
-                println!("leaving {}: it is not what install writes; remove {WRAPPER_ENV} from it yourself", p.conf.display())
-            }
-        }
-        // Only remove an override that points at our copy, and only that entry: `flatpak
-        // override --unset-env` would persist an instruction that also hides an inherited value.
-        if flatpak {
-            match override_removal(&p) {
-                Ok(a) => actions.extend(a),
-                Err(e) => println!("leaving the Flatpak override: {e}"),
-            }
-        }
-    }
+        uninstall_actions(&p, flatpak)?
+    };
     if actions.is_empty() {
         println!("nothing to {cmd}");
     }
@@ -327,7 +363,7 @@ pub fn run(cmd: &str, args: &[String]) -> Result<(), String> {
 
 fn status(p: &Paths, flatpak: bool) -> Result<(), String> {
     let conf = read_regular(&p.conf, 64 << 10).ok();
-    let configured = conf.as_ref().is_some_and(|c| installed_digest(c, &p.bin).is_some()) && p.bin.exists();
+    let configured = conf.as_ref().is_some_and(|c| installed_record(c, &p.bin).is_some()) && p.bin.exists();
     println!("hook configured: {}", if configured { "yes" } else { "no" });
     let shown = conf.as_ref().map(|c| String::from_utf8_lossy(c).trim_end().replace('\n', " / "));
     println!("  {}: {}", p.conf.display(), shown.as_deref().unwrap_or("absent"));
@@ -392,45 +428,86 @@ mod tests {
     }
 
     #[test]
-    fn conf_only_touched_when_ours() {
-        let dir = temp_dir("conf");
-        let conf = dir.join("50-vulkan-fudger.conf");
+    fn record_round_trip() {
         let bin = Path::new("/h/.local/bin/vulkan-fudger");
-        let kind = |a: Result<Option<Action>, String>| match a {
-            Ok(None) => "none",
-            Ok(Some(Action::Write(..))) => "write",
-            Ok(Some(_)) => "other",
-            Err(_) => "refuse",
-        };
-        assert_eq!(kind(conf_install(&conf, bin, "1-a")), "write");
-        std::fs::write(&conf, conf_text(bin, "1-a")).unwrap();
-        assert_eq!(installed_digest(&std::fs::read(&conf).unwrap(), bin).as_deref(), Some("1-a"));
-        assert_eq!(kind(conf_install(&conf, bin, "1-a")), "none");
-        assert_eq!(kind(conf_install(&conf, bin, "2-b")), "write", "upgrade replaces our own record");
-        for other in [format!("{}OTHER=1\n", conf_text(bin, "1-a")), format!("{WRAPPER_ENV}={}\n", bin.display())] {
-            std::fs::write(&conf, &other).unwrap();
-            assert_eq!(kind(conf_install(&conf, bin, "1-a")), "refuse");
-            assert_eq!(installed_digest(other.as_bytes(), bin), None);
+        let both = Record { bin: "1-a".into(), flatpak: Some("2-b".into()) };
+        assert_eq!(installed_record(conf_text(bin, &both).as_bytes(), bin), Some(both));
+        // What earlier versions wrote: the native binary only.
+        let old = format!("# installed by vulkan-fudger, binary 1-a\n{WRAPPER_ENV}={}\n", bin.display());
+        assert_eq!(installed_record(old.as_bytes(), bin), Some(Record { bin: "1-a".into(), flatpak: None }));
+        for other in [format!("{old}OTHER=1\n"), format!("{WRAPPER_ENV}={}\n", bin.display())] {
+            assert_eq!(installed_record(other.as_bytes(), bin), None);
         }
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn binaries_only_replaced_when_ours() {
+    fn binaries_only_replaced_when_recorded() {
         let dir = temp_dir("replace");
         let bin = dir.join("vulkan-fudger");
         let (new, old) = (digest(b"new"), digest(b"old"));
-        assert!(may_replace(&bin, &new, None).is_ok(), "absent");
+        assert_eq!(placement(&bin, &new, None), Ok(Some(false)), "absent: created");
         std::fs::write(&bin, b"new").unwrap();
-        assert!(may_replace(&bin, &new, None).is_ok(), "already the new binary");
+        assert!(placement(&bin, &new, None).is_err(), "the same binary, but not recorded");
+        assert_eq!(placement(&bin, &new, Some(&old)), Ok(None), "already placed, record not yet updated");
         std::fs::write(&bin, b"old").unwrap();
-        assert!(may_replace(&bin, &new, Some(&old)).is_ok(), "upgrade of the recorded binary");
-        assert!(may_replace(&bin, &new, None).is_err(), "unrecorded file");
+        assert_eq!(placement(&bin, &new, Some(&old)), Ok(Some(true)), "upgrade of the recorded binary");
+        assert!(placement(&bin, &new, None).is_err(), "unrecorded file");
         std::fs::write(&bin, b"user's own").unwrap();
-        assert!(may_replace(&bin, &new, Some(&old)).is_err(), "replaced after install");
+        assert!(placement(&bin, &new, Some(&old)).is_err(), "replaced after install");
         std::fs::remove_file(&bin).unwrap();
         std::os::unix::fs::symlink(dir.join("elsewhere"), &bin).unwrap();
-        assert!(may_replace(&bin, &new, None).is_err(), "dangling symlink");
+        assert!(placement(&bin, &new, None).is_err(), "dangling symlink");
+        // A file that appears after the check survives a create.
+        std::fs::remove_file(&bin).unwrap();
+        let create = Action::Copy(dir.join("src"), bin.clone(), false);
+        std::fs::write(dir.join("src"), b"new").unwrap();
+        std::fs::write(&bin, b"user's own").unwrap();
+        assert!(create.apply().is_err());
+        assert_eq!(std::fs::read(&bin).unwrap(), b"user's own");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Applies `actions` except running flatpak.
+    fn apply(actions: &[Action]) -> Result<(), String> {
+        actions.iter().filter(|a| !matches!(a, Action::Run(_))).try_for_each(Action::apply)
+    }
+
+    #[test]
+    fn ownership_is_per_destination() {
+        let dir = temp_dir("owner");
+        let p = test_paths(&dir);
+        let (v1, v2) = (dir.join("v1"), dir.join("v2"));
+        std::fs::write(&v1, b"v1").unwrap();
+        std::fs::write(&v2, b"v2").unwrap();
+        let place = |flatpak, exe: &Path| install_actions(&p, flatpak, exe).and_then(|a| apply(&a));
+        // Native only: the record does not cover the Flatpak path, so an identical file there
+        // is someone else's.
+        place(false, &v1).unwrap();
+        std::fs::create_dir_all(p.flatpak_bin.parent().unwrap()).unwrap();
+        std::fs::copy(&v1, &p.flatpak_bin).unwrap();
+        assert!(install_actions(&p, true, &v1).is_err());
+        std::fs::remove_file(&p.flatpak_bin).unwrap();
+        place(true, &v1).unwrap();
+        let rec = |p: &Paths| installed_record(&std::fs::read(&p.conf).unwrap(), &p.bin).unwrap();
+        assert_eq!(rec(&p), Record { bin: digest(b"v1"), flatpak: Some(digest(b"v1")) });
+        // An upgrade that stops after the native binary: the retry still owns the Flatpak copy.
+        let steps = install_actions(&p, true, &v2).unwrap();
+        apply(&steps[..2]).unwrap();
+        assert_eq!(rec(&p), Record { bin: digest(b"v2"), flatpak: Some(digest(b"v1")) });
+        place(true, &v2).unwrap();
+        assert_eq!(rec(&p), Record { bin: digest(b"v2"), flatpak: Some(digest(b"v2")) });
+        assert_eq!(std::fs::read(&p.flatpak_bin).unwrap(), b"v2");
+        // Uninstall removes both binaries and the record.
+        apply(&uninstall_actions(&p, true).unwrap()).unwrap();
+        assert!(!p.bin.exists() && !p.flatpak_bin.exists() && !p.conf.exists());
+        // An identical binary nobody recorded is refused, and the environment.d file only
+        // replaced when it is ours.
+        std::fs::copy(&v1, &p.bin).unwrap();
+        assert!(install_actions(&p, false, &v1).is_err());
+        std::fs::remove_file(&p.bin).unwrap();
+        std::fs::create_dir_all(p.conf.parent().unwrap()).unwrap();
+        std::fs::write(&p.conf, format!("{WRAPPER_ENV}={}\n", p.bin.display())).unwrap();
+        assert!(install_actions(&p, false, &v1).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -442,7 +519,7 @@ mod tests {
         let ours = format!("{WRAPPER_ENV}={}", p.flatpak_bin.display());
         let set = |text: &str| std::fs::write(&p.flatpak_override, text).unwrap();
         let removal = || match override_removal(&p).unwrap() {
-            Some(Action::Write(path, text)) if path == p.flatpak_override => Some(text),
+            Some(Action::Write(path, text, _)) if path == p.flatpak_override => Some(text),
             None => None,
             _ => panic!("unexpected action"),
         };
