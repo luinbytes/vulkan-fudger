@@ -6,6 +6,7 @@
 Follow [.github/WORKFLOW.md](.github/WORKFLOW.md), Lu's one workflow for every repo. This repo's values:
 
 - Release and integration branch: `main`. Open PRs against `main`.
-- Required CI checks: none. The local gate described in this repo is the bar.
+- Required CI checks: none.
+- Local gate: On Linux with the release target installed as `TARGET`, run `cargo test --locked --target "$TARGET" && cargo build --locked --release --target "$TARGET" && python3 -I ci/check-release.py "target/$TARGET/release/vulkan-fudger"` and verify static linkage per `.github/workflows/release.yml`. This is the bar until CI exists.
 - Changelog: `CHANGELOG.md`.
 <!-- workflow:end -->
